@@ -1,7 +1,11 @@
+# Line endings: LF in git and on disk on every machine; cmd.exe files CRLF (eol_normalize.py)
+* text=auto eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
 ###############################################################################
 # Set default behavior to automatically normalize line endings.
 ###############################################################################
-* text=auto
 
 ###############################################################################
 # Set default behavior for command prompt diff.
