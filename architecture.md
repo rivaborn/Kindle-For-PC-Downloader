@@ -37,7 +37,7 @@ UI Automation solves both problems, because the app publishes its whole library:
 So "does this book need downloading?" is simply "does a `download-button-…` exist?", and the button
 disappears when the download **completes** — a free progress signal.
 
-### Nine quirks that shape the code
+### Ten quirks that shape the code
 
 These were all measured against app version 1.0.23620.0 and are the reason several pieces of
 `KindleUia.cpp` look more defensive than they otherwise would. Numbers 5–9 were each found only by
@@ -79,6 +79,11 @@ reading a run log after the app looked like it was working.
    reported 240 downloads when 180 had happened. The only reliable signal is Kindle's content
    folder (`KindleContent.h`): `...\LocalState\Classic\Content\<ASIN>_EBOK` appears once the
    book is fetched — a median of 82 s after the press (worst seen 317 s), because Kindle queues.
+10. **A download in progress looks like a Download button.** It keeps the id `download-button-<ASIN>`
+    but its Name becomes **"Cancel download"** (and an `overlay-progress-bar` appears in the row).
+    Pressing it cancels the download, so `ClickDownload` reads the Name first and returns
+    `ClickResult::Downloading` instead of pressing. Kindle fetches one book at a time; an accepted
+    press can take from ~2 s to ~2 min to start even when little is queued.
 
 ---
 
@@ -213,10 +218,10 @@ main pass, one screen at a time:
         otherwise                        -> press it
     if the screen has anything to press and was just scrolled to: wait for it to settle first
     press each planned book (first 3 on a screen with the patient timing), then the Delay
-    every 150 presses: go back for dropped presses (below), then return
+    every 40 presses: go back for dropped presses (below), then return
     scroll down by viewport - 2 rows; 5 unmoved scrolls in a row = end of library
 
-end of run, up to two rounds:
+end of run, up to five rounds, stopping once a round recovers nothing:
     wait for Kindle's download queue to drain (no new book on disk for 90 s)
     go back for every pressed book still not on disk
 finally: wait for the queue again; report what is on disk, still queued, and missed (by title)
@@ -230,10 +235,19 @@ mouse-wheel jump (`ScrollBy`, in 20-notch bursts), re-anchor, correct, and centr
 Positions assume a stable sort — sort the library by Title or Author, not Recent.
 
 **When a book is pressed again.** A press that Kindle has accepted but not yet fetched must not be
-repeated: a second press cancels it. Mid-run, a book is pressed again only when it was pressed at
-least 6 minutes ago *and* at least 15 books pressed after it are already on disk — Kindle has
-evidently passed it by. At the end, the queue is drained first, so anything still missing
-qualifies. A book is pressed at most three times. If its row turns up with no Download button, it is
+repeated: a second press cancels it. Kindle fetches its queue **strictly in press order** (run of
+2026-12-13: every arrival in press order), so a book still missing once books pressed *after* it are
+on disk was dropped, not queued. Mid-run, a book is pressed again when it is at least a minute old
+and two later-pressed books are on disk. At the end, the queue is drained first, so anything still
+missing qualifies. A book is pressed at most six times.
+
+Kindle's `book_asset.db` (next to the content folders) is no faster a signal: a book gets a row
+only when its download *starts*, not when the press is accepted.
+
+**How often presses are dropped.** On 2026-12-13, with the settle wait and slow first presses, 44
+of the first 83 presses were still dropped — in runs of 7–15 consecutive presses that line up with
+the bursts in which Kindle writes finished books to disk, not with scrolls. Retrying is therefore
+the real fix; the settle wait only removes the post-scroll share. If its row turns up with no Download button, it is
 left alone (Kindle may be fetching it) and only reported as missed if it never reaches disk.
 
 **Counters.** *Downloaded* = in the content folder. *Queued* = pressed, not on disk yet. *Already

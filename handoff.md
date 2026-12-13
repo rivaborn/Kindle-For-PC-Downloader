@@ -83,43 +83,41 @@ of the dropped clicks were counted as successes.
   `marked.txt`, `kcontent.csv`) are on Predator_Helios in `build\alien-logs\` (untracked).
   On the Alien the originals are still in `%LOCALAPPDATA%\KindleDownloader\logs\`.
 
-## 5. Status (2026-12-13, Alien-3070-TI, branch `fix/uia-verify-on-disk`, not yet committed)
+## 5. Status (2026-12-13 11:25, Alien-3070-TI) — implemented, live-tested, deployed
 
-Implemented (all of 5b; builds clean at /W4, release + debug, and via the .vcxproj):
+Code on `master` (commits c965976 and the follow-up). Deployed to `C:\KindleDownloader\KindleDownloader.exe`
+(old exe kept as `KindleDownloader.exe.20261104.bak`). Not pushed.
 
-1. **Disk verification** — `KindleContent.h/.cpp` finds the content folder; a book counts as
-   Downloaded only when `<ASIN>_*` exists there. `HasDownloadButton` is gone; nothing polls Kindle
-   while waiting. Counters are now Downloaded / Queued / Already had / Missed.
-2. **Settle + patient presses** — before the first press on a newly scrolled screen, wait until two
-   list readings 400 ms apart agree (max 6 s; only on screens that have something to press). First
-   3 presses per screen: 700 ms hover + 250 ms after release; others 250 / 80 ms.
-3. **Retries without re-walking a 36,000-book library** — every visible row gets a list position
-   (anchored from previously seen rows, so long jumps are exact). Every 150 presses the run jumps
-   back to books pressed >= 6 min ago with >= 15 later presses already on disk, presses them again
-   (max 3 presses per book), and jumps back. At the end: drain the queue (90 s with nothing new on
-   disk), retry everything missing, twice; then list missed titles.
+What the engine does now: disk verification (`KindleContent`), settle before the first press on a
+screen, patient first presses, list read once per screen, row positions for jumping back,
+mid-run retries using Kindle's FIFO order (a missing book with later presses on disk was dropped),
+end-of-run rounds (up to 5, stop when a round gains nothing), never press a "Cancel download"
+button. See architecture.md quirks 8–10.
 
-Also fixed in the review: list read once per screen instead of before every press; cached list
-element and list-scoped button searches; 8 s UIA transaction timeout; up to 5 min wait for a big
-library to load; one failed list read no longer ends a run; stop/pause events no longer closed under
-the F9 hook thread; Paused no longer overwritten by worker state posts; stop-title checkbox no longer
-re-enabled in classic mode; Exit hides the window before joining; log no longer FlushFileBuffers per
-line; `build.bat` no longer `taskkill`s every KindleDownloader.exe (it would kill the deployed copy
-in `C:\KindleDownloader`); `.vcxproj` now builds KindleUia/KindleContent with C++17; empty
-`KWindow.cpp` removed.
+### Live runs (library sorted by **Recent**, stop title "Truth in Advertising: A Novel")
+| Run                    | Pressed | On disk                   | Missed |
+| ---------------------- | ------- | ------------------------- | ------ |
+| 10:37 (build c965976)  | 99      | 71                        | 28     |
+| 11:02 (final build)    | 19      | 14                        | 5      |
+| Total for the 99 books |         | 94 (incl. 3 test presses) | 5      |
 
-Learned: Kindle's `Content\book_asset.db` (SQLite; tables Book, Asset, DownloadState: Not started /
-In progress / Error / Complete) held exactly the 180 on-disk books, none of the 98 dropped ones.
-If a Book row appears *at press time*, it would be a fast "press accepted" signal — untested.
+The 5 left (After Nature; Confrontation (Starship Lost 4); Dark Places (Red River 5); Exodus (Mark
+of the Beast 1); Heir to the Darkmage) were pressed 7–8 times and never got even a row in
+`book_asset.db`: Kindle will not start them from a Download press. Check by hand.
+
+### Facts learned live
+- Kindle's queue is strictly FIFO (every arrival in press order) and it downloads one book at a time.
+- Drops come in stretches of 7–15 presses, roughly screen-by-screen, not only after scrolls; the
+  settle wait did not stop them. Retrying (safe thanks to FIFO) is what recovers them.
+- A downloading book's button Name is "Cancel download" (+ `overlay-progress-bar`); pressing it
+  cancels. `book_asset.db` only gets a row when a download starts — no faster than the folder.
+- An accepted press reaches disk 2 s – 2 min later even when nearly idle.
 
 ### Next
-- **Live test at the Alien desktop** (moves the mouse; needs the user's OK): run a few hundred books
-  sorted by Title, then measure with 5c. Check the log for `list settled after`, `retry click`,
-  `resumed at`, and that the miss rate after scrolls has dropped.
-- Test 5a.1 cheaply: press one book by hand and copy `book_asset.db` immediately — is there a Book
-  row before the folder appears?
-- Deploying means replacing `C:\KindleDownloader\KindleDownloader.exe` (the old build is still
-  running there, idle) — ask first.
+- Possible cause of the stretches of drops still unknown (scroll-offset desync between React
+  Native's hit-testing and the drawn list is the leading guess). A tiny wheel nudge before the
+  first press on a screen would test it.
+- Push `master` when the user agrees.
 
 ## 6. How to measure a run (5c) (PowerShell, on the Alien)
 ```powershell

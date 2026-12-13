@@ -45,7 +45,7 @@ The on-screen log shows each title as it goes, and the counters mean:
 | **Downloaded**  | Verified: the book is in Kindle's content folder on disk.                             |
 | **Queued**      | Pressed, not on disk yet. Kindle fetches queued books a minute or two later.          |
 | **Already had** | Rows that were already downloaded before this run.                                    |
-| **Missed**      | Still not on disk after being pressed up to three times, or could not be pressed.     |
+| **Missed**      | Still not on disk after being pressed up to six times, or could not be pressed.       |
 
 "Queued" is normal: Kindle takes a median of ~80 seconds to fetch a book after it is pressed.
 
@@ -58,10 +58,15 @@ still drawing the new rows — and gives no sign of it. The downloader therefore
   books on a screen more slowly;
 - checks Kindle's content folder (`%LOCALAPPDATA%\Packages\AMZNKindle.AmazonKindleReadingApp_*\LocalState\Classic\Content`)
   rather than believing a press worked;
-- every 150 presses, jumps back to books Kindle has clearly passed by without downloading,
-  presses them again, and jumps back to where it was;
-- at the end, waits for Kindle's queue to empty, goes back for anything still missing (twice),
+- every 40 presses, goes back to books Kindle has provably skipped — Kindle downloads strictly in
+  the order books were pressed, so a book still missing after later ones arrived was dropped —
+  presses them again, and returns to where it was;
+- at the end, waits for Kindle's queue to empty, goes back for anything still missing (up to five rounds, until a round gains nothing),
   and lists any book it could not get by title, on screen and in the log.
+
+A book whose button reads **Cancel download** is being fetched and is never pressed (that would
+cancel it). A book that stays missing through every round — on 2026-12-13, 5 of 99 never started
+however often they were pressed — usually needs a look in Kindle by hand.
 
 If you stop a run early, books still queued are reported as such; Kindle keeps fetching them. Any
 it drops keep their Download button, so the next run picks them up.

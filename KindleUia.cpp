@@ -15,6 +15,10 @@
 //    longer ClickTiming for the first clicks on a new screen. A dropped press
 //    looks exactly like a good one from here (the hit-test passes, SendInput
 //    succeeds); only the book's content folder appearing proves it worked.
+//  * While Kindle is fetching a book, its button keeps the id
+//    download-button-<ASIN> but its Name changes from "Download" to "Cancel
+//    download" (and an overlay-progress-bar appears in the row). Pressing it
+//    then cancels the download, so such a button is never pressed.
 //  * ScrollPattern works, but VerticalScrollPercent is stuck at 0, so list
 //    movement has to be detected by comparing which rows are realised. The
 //    pattern also intermittently does nothing while the list is busy, hence the
@@ -79,6 +83,14 @@ bool StartsWith(const std::wstring& s, const wchar_t* prefix)
     return s.size() >= n && wcsncmp(s.c_str(), prefix, n) == 0;
 }
 
+// "Cancel download" - the label a Download button takes while Kindle fetches
+// the book. Matched loosely, so a reworded or localised label that still
+// leads with "Cancel" is caught too.
+bool IsCancelLabel(const std::wstring& name)
+{
+    return _wcsnicmp(name.c_str(), L"Cancel", 6) == 0;
+}
+
 // Move the pointer in absolute virtual-desktop coordinates.
 void MovePointer(int x, int y)
 {
@@ -123,6 +135,7 @@ const wchar_t* ClickResultText(ClickResult r)
     case ClickResult::Occluded:      return L"the Download button is covered by another window";
     case ClickResult::OffScreen:     return L"the row is not fully on screen yet";
     case ClickResult::Gone:          return L"the Download button disappeared";
+    case ClickResult::Downloading:   return L"Kindle is already downloading it";
     default:                         return L"the click could not be sent";
     }
 }
@@ -435,6 +448,13 @@ bool Session::SnapshotItems(std::vector<BookItem>* out, std::wstring* err)
                     it.needsDownload = true;
                     it.asin = id.substr(wcslen(kDownloadPrefix));
                     e->get_CachedBoundingRectangle(&it.downloadRect);
+
+                    BSTR bn = nullptr;
+                    if (SUCCEEDED(e->get_CachedName(&bn)))
+                    {
+                        it.downloading = IsCancelLabel(FromBstr(bn));
+                        SysFreeString(bn);
+                    }
                 }
                 else if (ct == UIA_TextControlTypeId && textSeen < 2)
                 {
@@ -509,9 +529,20 @@ ClickResult Session::ClickDownload(const std::wstring& asin, const ClickTiming& 
 
     RECT r{};
     HRESULT hr = btn->get_CurrentBoundingRectangle(&r);
+    BSTR label = nullptr;
+    const bool haveLabel = SUCCEEDED(btn->get_CurrentName(&label));
+    const std::wstring labelText = haveLabel ? FromBstr(label) : std::wstring();
+    if (label) SysFreeString(label);
     btn->Release();
     if (FAILED(hr) || (r.right - r.left) <= 0 || (r.bottom - r.top) <= 0)
         return ClickResult::Gone;
+
+    // Never press a download in progress: that cancels it.
+    if (IsCancelLabel(labelText))
+    {
+        if (info) info->buttonRect = r;
+        return ClickResult::Downloading;
+    }
 
     if (info) info->buttonRect = r;
 

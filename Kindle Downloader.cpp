@@ -378,12 +378,19 @@ static bool StopRequested()
 #define AFTER_RELEASE_SLOW_MS   250
 
 // Pressing a book that Kindle is already fetching cancels it, so a book is only
-// pressed again when Kindle has clearly passed it by: pressed at least this
-// long ago, and this many books pressed after it are already on disk.
-#define RETRY_EVERY_PRESSES     150
-#define MISS_MIN_AGE_MS         (6u * 60u * 1000u)
-#define MISS_LATER_ON_DISK      15
-#define MAX_PRESSES_PER_BOOK    3        // the first press and two retries
+// pressed again once Kindle has provably passed it by. Kindle fetches its queue
+// strictly in the order the books were pressed (run of 2026-12-13: 39 of 39
+// arrivals in press order), so a book still missing when books pressed after it
+// are on disk was dropped, not queued. Two later arrivals, not one, as margin.
+#define RETRY_EVERY_PRESSES     40
+#define MISS_MIN_AGE_MS         (60u * 1000u)
+#define MISS_LATER_ON_DISK      2
+// Kindle drops presses in stretches while it is busy writing finished books
+// (44 of the first 83 presses on 2026-12-13), retries included, so allow a few.
+#define MAX_PRESSES_PER_BOOK    6
+// End of run: rounds of "go back for what is missing", stopping early once a
+// round recovers nothing. Each round on 2026-12-13 recovered 25-35% of the rest.
+#define END_RETRY_ROUNDS        5
 
 // End of run: the download queue is drained once this long passes with no new
 // book appearing on disk.
@@ -509,6 +516,7 @@ private:
     std::unordered_map<std::wstring, LONGLONG>  m_rowPos;
 
     bool       m_drained           = false;   // ran to the end and the queue emptied
+    size_t     m_lastRoundSize     = 0;       // books the previous end-of-run round went back for
     int        m_pressesSinceRetry = 0;
     ULONGLONG  m_lastDiskTick      = 0;    // last time a pending book reached disk
 };
@@ -527,11 +535,17 @@ void NewAppRun::Run()
 
         // Whatever Kindle has not fetched once its queue drains was dropped:
         // go back for it, let the queue drain again, and so on.
-        for (int round = 1; ok && m_verify && round < MAX_PRESSES_PER_BOOK; round++)
+        for (int round = 1; ok && m_verify && round <= END_RETRY_ROUNDS; round++)
         {
             if (!DrainQueue()) { ok = false; break; }
             std::vector<std::wstring> missed = RetryCandidates(true);
             if (missed.empty()) break;
+            if (round > 1 && missed.size() >= m_lastRoundSize)
+            {
+                LogUi(m_hDlg, L"The last retry round recovered nothing - not trying again.");
+                break;
+            }
+            m_lastRoundSize = missed.size();
             ok = RetryMissed(std::move(missed), false);
         }
         if (ok && m_verify) m_drained = DrainQueue();
@@ -774,6 +788,7 @@ bool NewAppRun::MainPass()
         // expensive thing the old loop did to an already overloaded Kindle.
         std::vector<const kuia::BookItem*> work;
         bool reachedStop = false;
+        std::wstring stopTitle;
         int  deferred    = 0;
 
         for (const kuia::BookItem& item : items)
@@ -783,8 +798,7 @@ bool NewAppRun::MainPass()
             if (m_cfg.stopAtTitle && kuia::MatchesStopTitle(item, m_cfg.stopTitle))
             {
                 reachedStop = true;
-                LogUi(m_hDlg, L"Reached the stop title: " + item.title);
-                LogUi(m_hDlg, L"Stopping without downloading it.");
+                stopTitle   = item.title;
                 break;
             }
 
@@ -796,8 +810,9 @@ bool NewAppRun::MainPass()
             // one by a couple of rows. Not a failure.
             if (!kuia::FullyInside(vp, item.downloadRect)) { deferred++; continue; }
 
-            // Already fetched (or being fetched) but the row has not caught up.
-            // Pressing it would cancel the transfer.
+            // Being fetched right now ("Cancel download"), or already fetched
+            // but the row has not caught up. Pressing would cancel it.
+            if (item.downloading) continue;
             if (m_verify && m_content.Has(item.asin)) { CountAlreadyHad(item); continue; }
 
             work.push_back(&item);
@@ -837,7 +852,12 @@ bool NewAppRun::MainPass()
 
         SweepPending();
         if (reread) continue;
-        if (reachedStop) return true;
+        if (reachedStop)
+        {
+            LogUi(m_hDlg, L"Reached the stop title: " + stopTitle);
+            LogUi(m_hDlg, L"Stopping without downloading it.");
+            return true;
+        }
 
         // Nothing left to press on this screen - move down.
         screen++;
@@ -918,6 +938,9 @@ NewAppRun::Outcome NewAppRun::PressFromScreen(const kuia::BookItem& item, const 
     case kuia::ClickResult::NotForeground:
         return Outcome::Reread;                 // KeepGoing() waits for Kindle
 
+    case kuia::ClickResult::Downloading:
+        return Outcome::Next;                   // Kindle has it; never press it again
+
     case kuia::ClickResult::Gone:
         if (m_verify && m_content.Has(asin)) { CountAlreadyHad(item); return Outcome::Next; }
         [[fallthrough]];   // the row moved under us
@@ -941,10 +964,10 @@ NewAppRun::Outcome NewAppRun::PressFromScreen(const kuia::BookItem& item, const 
 
 // ---- Going back for dropped presses ---------------------------------------
 
-// Books pressed but not on disk that Kindle has evidently passed by. Mid-run
-// that needs evidence (age, and later presses already on disk), because a
-// second press on a book still in Kindle's queue would cancel it. At the end
-// of the run the queue has drained, so everything still missing qualifies.
+// Books pressed but not on disk that Kindle has passed by. Mid-run that needs
+// proof - books pressed after it already on disk (Kindle's queue is FIFO) -
+// because a second press on a book still in the queue would cancel it. At the
+// end of the run the queue has drained, so everything still missing qualifies.
 std::vector<std::wstring> NewAppRun::RetryCandidates(bool endOfRun)
 {
     SweepPending();

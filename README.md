@@ -12,10 +12,11 @@ and the downloader believing they had worked. Now:
   Download button proved nothing: the list unloads rows a few screens away.
 - **Fewer presses are dropped.** Each new screen is given time to settle before its first press,
   and the first presses on a screen hover longer.
-- **Dropped presses are retried.** The app remembers where every book sits in the list. Every 150
-  presses it jumps straight back to books Kindle has clearly passed by, presses them again, and
-  jumps back; at the end it waits for Kindle's queue to empty and does the same for anything still
-  missing. Books it still could not get are listed by title.
+- **Dropped presses are retried.** Kindle downloads strictly in the order books are pressed, so a
+  book still missing after later ones have arrived was dropped. Every 40 presses the app goes back
+  for those (it remembers where every book sits in the list), presses them again, and returns; at
+  the end it waits for Kindle's queue to empty and does the same for anything still missing. Books
+  it still could not get are listed by title.
 - **Much less load on Kindle**, which matters on a 36,000-book library: the list is read once per
   screen instead of before every press, and nothing polls Kindle while waiting.
 

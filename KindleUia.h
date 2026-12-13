@@ -27,6 +27,7 @@ struct BookItem
     std::wstring fullName;      // "<title> by <author>" (+ ", New" once downloaded)
     std::wstring asin;          // taken from download-button-<ASIN>; empty when downloaded
     bool         needsDownload = false;
+    bool         downloading   = false;   // its button reads "Cancel download": Kindle is fetching it
     RECT         downloadRect{};  // screen coords of the Download button
     RECT         itemRect{};      // screen coords of the whole row
 };
@@ -40,6 +41,7 @@ enum class ClickResult
     Occluded,       // something else is on top of the button
     OffScreen,      // the row is outside the scroll viewport (retry after scrolling)
     Gone,           // the button vanished before we could press it
+    Downloading,    // the button reads "Cancel download" - pressing would cancel it
     Failed          // SendInput or UIA failed
 };
 
