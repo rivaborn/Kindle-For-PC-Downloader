@@ -65,6 +65,16 @@ struct ScrollInfo
     LONG   viewHeight = 0;
 };
 
+// How patiently to press a button. React Native ignores a press that arrives
+// before it has processed pointer-enter, and right after a scroll its UI thread
+// is busy rendering the newly realised rows for several seconds - so the first
+// clicks on a new screen get a much longer hover than the rest.
+struct ClickTiming
+{
+    DWORD hoverMs        = 250;   // pointer resting on the button before the press
+    DWORD afterReleaseMs = 80;    // pointer kept there after the release
+};
+
 // Everything we learned while trying to press one Download button. Written to
 // the run log so a failure can be diagnosed after the fact.
 struct ClickInfo
@@ -91,8 +101,10 @@ public:
     // Initialise COM + UI Automation. Returns false and fills `err` on failure.
     bool Initialize(std::wstring* err);
 
-    // Locate the running Kindle window and its library list.
-    bool Attach(std::wstring* err);
+    // Locate the running Kindle window and its library list. `listMissing` is
+    // set when the window was found but its library list was not (yet) - a
+    // large library can take minutes to appear, so the caller may retry.
+    bool Attach(std::wstring* err, bool* listMissing = nullptr);
 
     // True while the attached window still exists.
     bool IsAlive() const;
@@ -114,31 +126,54 @@ public:
     // The scroll viewport in screen coords. Only rows inside it can be clicked.
     bool GetViewport(RECT* out) const;
 
-    // True when this book still shows a Download button, i.e. it has not
-    // finished downloading. Used to confirm a press actually did something.
-    bool HasDownloadButton(const std::wstring& asin) const;
+    // Where this book's Download button is right now, in screen coords. False
+    // when the book shows no Download button *or* its row is not realised (the
+    // list unloads rows a few screens away) - so on its own this proves
+    // nothing about whether the book downloaded.
+    bool GetDownloadButtonRect(const std::wstring& asin, RECT* out) const;
 
     // Press one book's Download button. Re-resolves the button by ASIN and
     // hit-tests the point immediately beforehand, so a moved, scrolled-away or
     // covered button is reported rather than clicked blindly.
-    ClickResult ClickDownload(const std::wstring& asin, ClickInfo* info);
+    ClickResult ClickDownload(const std::wstring& asin, const ClickTiming& timing,
+                              ClickInfo* info);
 
-    // Move the library down by a bit less than one screenful, so consecutive
-    // passes overlap by a couple of rows and no row is ever stepped over while
-    // it is only half on screen.
+    // Move the library by a bit less than one screenful, so consecutive passes
+    // overlap by a couple of rows and no row is ever stepped over while it is
+    // only half on screen. `down` = towards the end of the library.
     //
     // Uses the mouse wheel, which moves a small measured amount per notch, and
     // re-calibrates itself from what actually happened. The scroll pattern is
     // only a fallback: it moves exactly one viewport, leaving no overlap.
-    ScrollResult ScrollDown(ScrollInfo* info);
+    //
+    // `before`, if given, must be a fresh SnapshotItems() result; it saves one
+    // read of the list, which matters on a huge library.
+    ScrollResult Scroll(bool down, ScrollInfo* info,
+                        const std::vector<BookItem>* before = nullptr);
+    ScrollResult ScrollDown(ScrollInfo* info) { return Scroll(true,  info); }
+
+    // Move the list by roughly `px` pixels (positive = down) with the mouse
+    // wheel, in bursts, without measuring. For long jumps; the caller finds out
+    // where it landed from the rows it can see. Returns the notches sent.
+    int ScrollBy(LONG px);
+
+    // Measured pixels per wheel notch (refined by every measured scroll).
+    double PxPerNotch() const { return m_pxPerNotch; }
 
 private:
     IUIAutomationElement* FindByAutomationId(IUIAutomationElement* root,
                                              const wchar_t* id,
                                              int scope) const;
+
+    // The library list element (AddRef'd; caller releases). Cached, because
+    // finding it means searching the whole window, and it is needed several
+    // times per click; re-found only when the cached element has gone stale.
     IUIAutomationElement* FlatList() const;
 
-    // Spin the mouse wheel over the middle of the list.
+    // A book's Download button, searched for inside the list only.
+    IUIAutomationElement* FindDownloadButton(const std::wstring& asin) const;
+
+    // Spin the mouse wheel over the middle of the list. Positive = down.
     bool WheelScroll(int notches);
 
     // Row pitch and viewport height, both in pixels, from a snapshot.
@@ -155,12 +190,18 @@ private:
     IUIAutomationElement*      m_root     = nullptr;   // the Kindle window element
     IUIAutomationCondition*    m_itemCond = nullptr;   // AutomationId == library-item-container
     IUIAutomationCacheRequest* m_cache    = nullptr;
+    mutable IUIAutomationElement* m_flat  = nullptr;   // cached library list, see FlatList()
     HWND                       m_hwnd     = nullptr;
 
     // Measured mouse-wheel step. Seeded with what this app does at 100% DPI and
     // corrected from observation, so a different wheel setting self-corrects.
     double                     m_pxPerNotch = 48.0;
 };
+
+// True when `inner` lies wholly inside `outer`, at least `margin` px from every
+// edge. A Download button that is only partly inside the viewport is clipped and
+// cannot be pressed, so this is the one test used everywhere for "clickable".
+bool FullyInside(const RECT& outer, const RECT& inner, LONG margin = 4);
 
 // Normalise a string for tolerant title comparison: lowercase, collapse runs of
 // whitespace, drop surrounding space.

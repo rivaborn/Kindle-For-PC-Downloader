@@ -5,9 +5,10 @@
 //
 //   New Kindle app (Microsoft Store)
 //       Drives the app through UI Automation. It reads the real title of every
-//       row, presses that row's own Download button, confirms the download
-//       actually started, and can stop when it reaches a title you name.
-//       See KindleUia.h/.cpp.
+//       row, presses that row's own Download button, confirms each download by
+//       finding the book in Kindle's content folder, goes back for presses the
+//       app dropped, and can stop when it reaches a title you name.
+//       See KindleUia.h/.cpp and KindleContent.h/.cpp.
 //
 //   Classic Kindle for PC
 //       The original behaviour: send Enter to download the selected book and
@@ -20,8 +21,10 @@
 #include "framework.h"
 #include "Kindle Downloader.h"
 #include "KindleUia.h"
+#include "KindleContent.h"
 
 #include <commctrl.h>
+#include <algorithm>
 #include <thread>
 #include <atomic>
 #include <mutex>
@@ -49,8 +52,6 @@
 #define END_OF_LIBRARY_TRIES 5
 #define SCROLL_RETRY_WAIT_MS 1500
 
-// How often to re-check whether a download has finished.
-#define DOWNLOAD_POLL_MS     250
 // How many times a transient click failure (row moved, button covered) may be
 // retried before the book is reported as skipped.
 #define CLICK_RETRY_LIMIT    3
@@ -133,9 +134,11 @@ public:
         WideCharToMultiByte(CP_UTF8, 0, line.c_str(), (int)line.size(),
                             &utf8[0], bytes, nullptr, nullptr);
 
+        // No FlushFileBuffers: WriteFile already hands the bytes to the OS, so
+        // they survive the process being killed. Forcing them to the platter on
+        // every one of a 36,000-book run's lines only slowed the worker down.
         DWORD written = 0;
         WriteFile(m_handle, utf8.data(), (DWORD)utf8.size(), &written, nullptr);
-        FlushFileBuffers(m_handle);   // a long run may be killed; never lose the tail
     }
 
     void Close()
@@ -164,17 +167,20 @@ static HWND                 g_hDlg   = NULL;
 static AppState             g_state  = Idle;
 static FileLog              g_log;
 
-// Worker thread + sync primitives
+// Worker thread + sync primitives. The events live as long as the app: the F9
+// hook thread signals them at any moment, so they must never be closed under it.
 static std::thread          g_workerThread;
 static HANDLE               g_hStopEvent  = NULL;  // manual-reset; SET = stop
 static HANDLE               g_hPauseEvent = NULL;  // manual-reset; SET = running, RESET = paused
 
 // Progress shared with the UI thread.
 static std::mutex           g_progressMutex;
-static int                  g_confirmed  = 0;   // download verified to have finished
-static int                  g_started    = 0;   // press delivered (includes confirmed)
+static bool                 g_classicRun = false;  // counters mean "keys sent"
+static int                  g_confirmed  = 0;   // new app: book found on disk
+static int                  g_started    = 0;   // books pressed (classic: keys sent)
+static int                  g_pending    = 0;   // new app: pressed, not on disk yet
 static int                  g_alreadyHad = 0;
-static int                  g_skipped    = 0;   // genuine failures
+static int                  g_skipped    = 0;   // given up on, or dropped and not recovered
 static std::wstring         g_currentBook;
 
 // F9 keyboard hook thread
@@ -199,7 +205,8 @@ static void         HookThreadProc();
 static void LogUi(HWND hDlg, const std::wstring& text)
 {
     g_log.Line(text);
-    PostMessage(hDlg, WM_APP_LOG, 0, (LPARAM)new std::wstring(text));
+    std::wstring* copy = new std::wstring(text);
+    if (!PostMessage(hDlg, WM_APP_LOG, 0, (LPARAM)copy)) delete copy;
 }
 
 // Detail that would drown the on-screen list; log file only.
@@ -222,6 +229,7 @@ static void ResetProgress()
     std::lock_guard<std::mutex> lock(g_progressMutex);
     g_confirmed  = 0;
     g_started    = 0;
+    g_pending    = 0;
     g_alreadyHad = 0;
     g_skipped    = 0;
     g_currentBook.clear();
@@ -250,6 +258,10 @@ int APIENTRY wWinMain(_In_     HINSTANCE hInstance,
     INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_UPDOWN_CLASS | ICC_STANDARD_CLASSES };
     InitCommonControlsEx(&icc);
 
+    g_hStopEvent  = CreateEvent(NULL, TRUE, FALSE, NULL);
+    g_hPauseEvent = CreateEvent(NULL, TRUE, TRUE,  NULL);
+    if (!g_hStopEvent || !g_hPauseEvent) return 1;
+
     // Start the F9 keyboard hook on its own thread (needs a message pump).
     g_hookReadyEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
     std::thread hookThread(HookThreadProc);
@@ -266,6 +278,8 @@ int APIENTRY wWinMain(_In_     HINSTANCE hInstance,
     hookThread.join();
 
     g_log.Close();
+    CloseHandle(g_hStopEvent);
+    CloseHandle(g_hPauseEvent);
     return 0;
 }
 
@@ -325,7 +339,61 @@ static bool StopRequested()
 
 // ===========================================================================
 // Engine 1 - the new Kindle app, driven through UI Automation
+//
+// How a press is verified. Pressing a Download button proves nothing: the app
+// silently drops presses while it is busy (worst right after a scroll), and a
+// Download button vanishes whenever its row scrolls out of the virtualised list,
+// downloaded or not. The run of 2026-12-13 believed 240 books downloaded when
+// only 180 were. So a book counts as downloaded only once Kindle's content
+// folder holds it (see KindleContent.h); until then it is "queued".
+//
+// How a dropped press is retried. Kindle takes a minute or more to fetch a
+// queued book, so a drop is only visible long after we have scrolled on - on a
+// 36,000-book library, thousands of screens later if we waited for the end. So
+// every row we see is given a position in the list (pixels from where the run
+// started), and the run periodically jumps straight back to the presses that
+// Kindle has had ample time to act on but has not, presses them again, and
+// jumps back to carry on. Whatever is still missing at the end gets the same
+// treatment once Kindle's download queue has drained, and is then reported
+// by title.
+//
+// Load on Kindle. Every UI Automation call is a cross-process call into an app
+// that is already busy, and a busier Kindle drops more presses. The list is
+// read once per screen (each press still re-resolves its own button), and
+// nothing polls Kindle while waiting - the checks go to the disk instead.
 // ===========================================================================
+
+// A list that is still rendering after a scroll ignores presses. Before the
+// first press on a screen, wait until two readings this far apart agree.
+#define SETTLE_POLL_MS          400
+#define SETTLE_MAX_MS           6000
+
+// The first presses on a freshly scrolled screen get a patient hover, the rest
+// a short one. (Run of 2026-12-13: 82% of first presses after a scroll were
+// dropped, 62% of second, 39% of third, ~2% from the sixth on.)
+#define SLOW_CLICKS_PER_SCREEN  3
+#define HOVER_MS                250
+#define HOVER_SLOW_MS           700
+#define AFTER_RELEASE_MS        80
+#define AFTER_RELEASE_SLOW_MS   250
+
+// Pressing a book that Kindle is already fetching cancels it, so a book is only
+// pressed again when Kindle has clearly passed it by: pressed at least this
+// long ago, and this many books pressed after it are already on disk.
+#define RETRY_EVERY_PRESSES     150
+#define MISS_MIN_AGE_MS         (6u * 60u * 1000u)
+#define MISS_LATER_ON_DISK      15
+#define MAX_PRESSES_PER_BOOK    3        // the first press and two retries
+
+// End of run: the download queue is drained once this long passes with no new
+// book appearing on disk.
+#define QUEUE_IDLE_MS           (90u * 1000u)
+#define QUEUE_POLL_MS           2000
+
+// A big library can take minutes to show its list after Kindle starts.
+#define ATTACH_WAIT_MS          (5u * 60u * 1000u)
+// Jumps allowed to reach one position before giving up on it.
+#define NAV_MAX_STEPS           25
 
 // Bring Kindle forward, waiting (interruptibly) if the user is busy elsewhere.
 // Returns false if stop was requested while waiting.
@@ -355,314 +423,769 @@ static bool WaitUntilKindleActive(HWND hDlg, kuia::Session& session, bool& annou
     return false;
 }
 
-// Is this Download button wholly inside the scroll viewport?
-//
-// A button that is only half on screen is clipped and cannot be pressed - but
-// that is not a failure, it just has not come round yet. Keeping this test the
-// same as the one ClickDownload applies means we never report a book as
-// "skipped" when all that happened is that it was still half off the screen.
-static bool ButtonFullyVisible(const RECT& button, const RECT& viewport)
+static std::wstring ScrollText(const kuia::ScrollInfo& si, kuia::ScrollResult sr)
 {
-    const LONG margin = 4;
-    return button.left   >= viewport.left   + margin
-        && button.top    >= viewport.top    + margin
-        && button.right  <= viewport.right  - margin
-        && button.bottom <= viewport.bottom - margin;
+    return L"scroll: moved=" + std::to_wstring(si.movedPx) + L"px target="
+         + std::to_wstring(si.targetPx) + L"px notches=" + std::to_wstring(si.notchesSent)
+         + L" px/notch=" + std::to_wstring((int)(si.pxPerNotch + 0.5))
+         + L" row=" + std::to_wstring(si.rowHeight)
+         + L" view=" + std::to_wstring(si.viewHeight)
+         + (si.usedPattern ? L" (scroll pattern)" : L" (wheel)")
+         + L" -> " + (sr == kuia::ScrollResult::Moved    ? L"moved"
+                    : sr == kuia::ScrollResult::NotMoved ? L"did not move"
+                                                         : L"failed");
 }
 
-// Wait for a book's Download button to disappear, which is how this app says
-// the download finished.
-//   1  = confirmed finished
-//   0  = still downloading when the budget ran out
-//  -1  = stop requested
-static int WaitForDownloadToClear(kuia::Session& session, const std::wstring& asin, DWORD budgetMs)
+class NewAppRun
 {
-    const ULONGLONG t0 = GetTickCount64();
-    while (GetTickCount64() - t0 < budgetMs)
+public:
+    NewAppRun(HWND hDlg, const RunConfig& cfg) : m_hDlg(hDlg), m_cfg(cfg) {}
+    void Run();
+
+private:
+    // One book we have pressed.
+    struct Press
     {
-        if (!session.HasDownloadButton(asin)) return 1;
-        if (WaitInterruptible(DOWNLOAD_POLL_MS)) return -1;
+        std::wstring title;
+        LONGLONG     pos       = 0;     // row top, in list pixels (see m_scrollPos)
+        ULONGLONG    lastTick  = 0;     // when it was last pressed
+        int          presses   = 0;
+        int          notFound  = 0;     // retry trips that found no Download button
+        bool         onDisk    = false;
+    };
+
+    enum class Outcome { Pressed, Next, Reread, Abort };
+    enum class Nav     { Found, NotFound, Abort };
+
+    bool Start();
+    bool MainPass();
+    Outcome PressFromScreen(const kuia::BookItem& item, const RECT& vp, bool slow);
+    bool ReadScreen(std::vector<kuia::BookItem>* items, RECT* vp, bool settle);
+    bool WaitForStableList(std::vector<kuia::BookItem>* items);
+    void Anchor(const std::vector<kuia::BookItem>& items, const RECT& vp);
+    Nav  NavigateTo(LONGLONG pos, const std::wstring* asin);
+    bool RetryMissed(std::vector<std::wstring> asins, bool resumeAfter);
+    std::vector<std::wstring> RetryCandidates(bool endOfRun);
+    bool DrainQueue();
+    void SweepPending();
+    void CountAlreadyHad(const kuia::BookItem& item);
+    void GiveUp(const std::wstring& asin, const std::wstring& title, const std::wstring& why);
+    bool KeepGoing();
+    void Summary();
+
+    static std::wstring Key(const kuia::BookItem& it) { return it.title + L'\x1f' + it.author; }
+    static bool Visible(const kuia::BookItem& it, const RECT& vp)
+    {
+        const LONG c = (it.itemRect.top + it.itemRect.bottom) / 2;
+        return c >= vp.top && c <= vp.bottom;
     }
-    return session.HasDownloadButton(asin) ? 0 : 1;
+    static kuia::ClickTiming Timing(bool slow)
+    {
+        kuia::ClickTiming t;
+        t.hoverMs        = slow ? HOVER_SLOW_MS         : HOVER_MS;
+        t.afterReleaseMs = slow ? AFTER_RELEASE_SLOW_MS : AFTER_RELEASE_MS;
+        return t;
+    }
+
+    HWND                    m_hDlg;
+    RunConfig               m_cfg;
+    kuia::Session           m_session;
+    kcontent::ContentFolder m_content;
+    bool                    m_verify    = false;   // content folder found
+    bool                    m_announced = false;   // "waiting for Kindle" shown
+    bool                    m_closed    = false;   // Kindle window went away
+
+    std::unordered_map<std::wstring, Press>    m_presses;   // by ASIN
+    std::unordered_set<std::wstring>           m_pending;   // pressed, not on disk, still in play
+    std::unordered_set<std::wstring>           m_gaveUp;    // never press again
+    std::unordered_map<std::wstring, int>      m_failures;  // transient press failures
+    std::unordered_set<std::wstring>           m_counted;   // rows tallied as "already had"
+    std::vector<std::wstring>                  m_missed;    // titles reported missing
+
+    // Where the list is. m_scrollPos is the list-pixel offset of the viewport's
+    // top edge, 0 where the run began. m_rowPos remembers each row seen, which
+    // lets a later reading work out exactly where we are after a long jump.
+    LONGLONG                                    m_scrollPos = 0;
+    std::unordered_map<std::wstring, LONGLONG>  m_rowPos;
+
+    bool       m_drained           = false;   // ran to the end and the queue emptied
+    int        m_pressesSinceRetry = 0;
+    ULONGLONG  m_lastDiskTick      = 0;    // last time a pending book reached disk
+};
+
+void NewAppRun::Run()
+{
+    g_log.Line(L"=== Run started: new Kindle app (UI Automation) ===");
+    g_log.Line(L"delay=" + std::to_wstring(m_cfg.delaySec) + L"s  stop-at-title="
+               + (m_cfg.stopAtTitle ? (L"\"" + m_cfg.stopTitle + L"\"") : std::wstring(L"(off)")));
+
+    if (Start())
+    {
+        PostMessage(m_hDlg, WM_APP_SET_STATE, (WPARAM)Running, 0);
+
+        bool ok = MainPass();
+
+        // Whatever Kindle has not fetched once its queue drains was dropped:
+        // go back for it, let the queue drain again, and so on.
+        for (int round = 1; ok && m_verify && round < MAX_PRESSES_PER_BOOK; round++)
+        {
+            if (!DrainQueue()) { ok = false; break; }
+            std::vector<std::wstring> missed = RetryCandidates(true);
+            if (missed.empty()) break;
+            ok = RetryMissed(std::move(missed), false);
+        }
+        if (ok && m_verify) m_drained = DrainQueue();
+        Summary();
+    }
+
+    SetCurrentBook(m_hDlg, L"");
+    g_log.Line(L"=== Run ended ===");
+    PostMessage(m_hDlg, WM_APP_SET_STATE, (WPARAM)Stopped, 0);
 }
 
-// Books whose download had not finished when we moved on usually finish a few
-// seconds later. Sweep them without blocking, purely so the counters catch up.
-//
-// We deliberately do NOT wait for them: Kindle completes downloads in the
-// background whether or not their row is still on screen (verified - books
-// pressed in one pass were confirmed complete several passes later), so
-// blocking here would cost minutes per screen on a large library.
-static void SweepPending(HWND hDlg, kuia::Session& session,
-                         std::unordered_set<std::wstring>& pending)
+bool NewAppRun::Start()
 {
-    if (pending.empty()) return;
-
-    size_t cleared = 0;
-    for (auto it = pending.begin(); it != pending.end(); )
+    std::wstring err;
+    if (!m_session.Initialize(&err))
     {
-        if (!session.HasDownloadButton(*it))
+        LogUi(m_hDlg, L"Cannot start: " + err);
+        return false;
+    }
+
+    // A large library can take minutes to appear after Kindle starts.
+    const ULONGLONG t0 = GetTickCount64();
+    bool announced = false;
+    for (;;)
+    {
+        bool listMissing = false;
+        if (m_session.Attach(&err, &listMissing)) break;
+
+        if (!listMissing || GetTickCount64() - t0 >= ATTACH_WAIT_MS)
         {
-            {
-                std::lock_guard<std::mutex> lock(g_progressMutex);
-                g_confirmed++;
-            }
-            cleared++;
-            it = pending.erase(it);
+            LogUi(m_hDlg, L"Cannot start: " + err);
+            return false;
+        }
+        if (!announced)
+        {
+            LogUi(m_hDlg, L"Waiting for the Kindle library to finish loading...");
+            announced = true;
+        }
+        if (WaitInterruptible(2000)) return false;
+    }
+    LogUi(m_hDlg, L"Attached to the Kindle app.");
+
+    m_verify = m_content.Locate(&err);
+    if (m_verify)
+        LogDetail(L"content folder: " + m_content.Path());
+    else
+        LogUi(m_hDlg, L"Warning: downloads cannot be verified (" + err + L"). Missed books "
+                      L"will not be retried.");
+
+    if (m_cfg.stopAtTitle)
+        LogUi(m_hDlg, L"Will stop when it reaches: " + m_cfg.stopTitle);
+    return true;
+}
+
+// Pause, stop, window gone, window not in front.
+bool NewAppRun::KeepGoing()
+{
+    if (WaitInterruptible(0)) return false;
+    if (!m_session.IsAlive())
+    {
+        if (!m_closed) LogUi(m_hDlg, L"The Kindle window closed - stopping.");
+        m_closed = true;
+        return false;
+    }
+    return WaitUntilKindleActive(m_hDlg, m_session, m_announced);
+}
+
+// ---- Reading the list -----------------------------------------------------
+
+static bool SameLayout(const std::vector<kuia::BookItem>& a, const std::vector<kuia::BookItem>& b)
+{
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); i++)
+    {
+        if (a[i].title != b[i].title || a[i].needsDownload != b[i].needsDownload
+            || !EqualRect(&a[i].itemRect, &b[i].itemRect))
+            return false;
+    }
+    return true;
+}
+
+// Read until two readings agree. Right after a scroll the app spends seconds
+// realising new rows; presses sent during that time are dropped.
+bool NewAppRun::WaitForStableList(std::vector<kuia::BookItem>* items)
+{
+    std::wstring err;
+    std::vector<kuia::BookItem> a, b;
+    if (!m_session.SnapshotItems(&a, &err)) return false;
+
+    const ULONGLONG t0 = GetTickCount64();
+    while (GetTickCount64() - t0 < SETTLE_MAX_MS)
+    {
+        if (WaitInterruptible(SETTLE_POLL_MS)) return false;
+        if (!m_session.SnapshotItems(&b, &err)) return false;
+        if (SameLayout(a, b))
+        {
+            LogDetail(L"list settled after " + std::to_wstring(GetTickCount64() - t0) + L"ms ("
+                      + std::to_wstring(b.size()) + L" rows realised)");
+            *items = std::move(b);
+            return true;
+        }
+        a.swap(b);
+    }
+    LogDetail(L"list still changing after " + std::to_wstring(SETTLE_MAX_MS) + L"ms - carrying on");
+    *items = std::move(a);
+    return true;
+}
+
+bool NewAppRun::ReadScreen(std::vector<kuia::BookItem>* items, RECT* vp, bool settle)
+{
+    // A busy Kindle can fail a single read (a UIA call timing out); one bad
+    // read must not end a run that has been going for a day.
+    const int kAttempts = 4;
+    std::wstring err;
+    for (int attempt = 1; attempt <= kAttempts; attempt++)
+    {
+        const bool ok = settle ? WaitForStableList(items) : m_session.SnapshotItems(items, &err);
+        if (StopRequested()) return false;
+        if (ok && m_session.GetViewport(vp))
+        {
+            Anchor(*items, *vp);
+            return true;
+        }
+        if (!m_session.IsAlive()) break;
+        LogDetail(L"could not read the library list (attempt " + std::to_wstring(attempt)
+                  + L" of " + std::to_wstring(kAttempts) + L") " + err);
+        if (WaitInterruptible(1500u * (DWORD)attempt)) return false;
+    }
+    LogUi(m_hDlg, L"Could not read the library list - is Kindle still showing your Library? " + err);
+    return false;
+}
+
+// Work out m_scrollPos from rows seen before (exact, however far we jumped),
+// then remember every visible row's position.
+void NewAppRun::Anchor(const std::vector<kuia::BookItem>& items, const RECT& vp)
+{
+    std::vector<LONGLONG> est;
+    for (const kuia::BookItem& it : items)
+    {
+        if (!Visible(it, vp)) continue;
+        auto f = m_rowPos.find(Key(it));
+        if (f != m_rowPos.end()) est.push_back(f->second - (it.itemRect.top - vp.top));
+    }
+
+    const bool anchored = !est.empty();
+    if (anchored)
+    {
+        // The median shrugs off a duplicate title or a recycled row.
+        std::nth_element(est.begin(), est.begin() + est.size() / 2, est.end());
+        m_scrollPos = est[est.size() / 2];
+    }
+
+    for (const kuia::BookItem& it : items)
+    {
+        if (!Visible(it, vp)) continue;
+        const LONGLONG p = m_scrollPos + (it.itemRect.top - vp.top);
+        if (anchored) m_rowPos[Key(it)] = p;
+        else          m_rowPos.emplace(Key(it), p);
+    }
+}
+
+// ---- Counters --------------------------------------------------------------
+
+void NewAppRun::CountAlreadyHad(const kuia::BookItem& item)
+{
+    if (!m_counted.insert(Key(item)).second) return;
+    std::lock_guard<std::mutex> lock(g_progressMutex);
+    g_alreadyHad++;
+}
+
+void NewAppRun::GiveUp(const std::wstring& asin, const std::wstring& title, const std::wstring& why)
+{
+    m_gaveUp.insert(asin);
+    if (m_pending.erase(asin))
+    {
+        std::lock_guard<std::mutex> lock(g_progressMutex);
+        g_pending--;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_progressMutex);
+        g_skipped++;
+    }
+    m_missed.push_back(title);
+    LogUi(m_hDlg, L"Skipped '" + title + L"' - " + why);
+}
+
+// Move books that have reached the disk from "queued" to "downloaded". Only
+// touches the disk, never Kindle, so it is cheap to call often.
+void NewAppRun::SweepPending()
+{
+    if (!m_verify || m_pending.empty()) return;
+
+    size_t done = 0;
+    for (auto it = m_pending.begin(); it != m_pending.end(); )
+    {
+        if (m_content.Has(*it))
+        {
+            m_presses[*it].onDisk = true;
+            it = m_pending.erase(it);
+            done++;
         }
         else ++it;
     }
 
-    if (cleared)
+    if (done)
     {
-        LogDetail(std::to_wstring(cleared) + L" download(s) finished; "
-                  + std::to_wstring(pending.size()) + L" still running");
-        PostMessage(hDlg, WM_APP_PROGRESS, 0, 0);
+        m_lastDiskTick = GetTickCount64();
+        {
+            std::lock_guard<std::mutex> lock(g_progressMutex);
+            g_confirmed += (int)done;
+            g_pending   -= (int)done;
+        }
+        LogDetail(std::to_wstring(done) + L" book(s) reached disk; "
+                  + std::to_wstring(m_pending.size()) + L" still queued");
+        PostMessage(m_hDlg, WM_APP_PROGRESS, 0, 0);
+    }
+}
+
+// ---- The main pass ---------------------------------------------------------
+
+bool NewAppRun::MainPass()
+{
+    int  noScrollStreak  = 0;
+    int  pressesOnScreen = 0;
+    bool settle   = true;   // this screen must settle before its first press
+    bool settleNow = false; // ...so this reading waits for it
+    int  screen   = 0;
+
+    for (;;)
+    {
+        if (!KeepGoing()) return false;
+
+        std::vector<kuia::BookItem> items;
+        RECT vp{};
+        if (!ReadScreen(&items, &vp, settleNow)) return false;
+
+        // Plan the whole screen from this one reading. Each press re-resolves
+        // its own button by ASIN and hit-tests it, so a stale rectangle is
+        // never clicked; re-reading ~150 rows before every press was the most
+        // expensive thing the old loop did to an already overloaded Kindle.
+        std::vector<const kuia::BookItem*> work;
+        bool reachedStop = false;
+        int  deferred    = 0;
+
+        for (const kuia::BookItem& item : items)
+        {
+            if (!Visible(item, vp)) continue;
+
+            if (m_cfg.stopAtTitle && kuia::MatchesStopTitle(item, m_cfg.stopTitle))
+            {
+                reachedStop = true;
+                LogUi(m_hDlg, L"Reached the stop title: " + item.title);
+                LogUi(m_hDlg, L"Stopping without downloading it.");
+                break;
+            }
+
+            if (!item.needsDownload) { CountAlreadyHad(item); continue; }
+            if (item.asin.empty() || m_presses.count(item.asin) || m_gaveUp.count(item.asin))
+                continue;
+
+            // Half-visible rows wait for the next screen, which overlaps this
+            // one by a couple of rows. Not a failure.
+            if (!kuia::FullyInside(vp, item.downloadRect)) { deferred++; continue; }
+
+            // Already fetched (or being fetched) but the row has not caught up.
+            // Pressing it would cancel the transfer.
+            if (m_verify && m_content.Has(item.asin)) { CountAlreadyHad(item); continue; }
+
+            work.push_back(&item);
+        }
+
+        // Most screens of a big, part-downloaded library have nothing to press.
+        // Only a screen that does is worth waiting on to settle.
+        if (settle && !settleNow && !work.empty()) { settleNow = true; continue; }
+        settle = settleNow = false;
+
+        bool reread = false;
+        for (const kuia::BookItem* item : work)
+        {
+            if (!KeepGoing()) return false;
+
+            const Outcome o = PressFromScreen(*item, vp, pressesOnScreen < SLOW_CLICKS_PER_SCREEN);
+            if (o == Outcome::Abort) return false;
+            if (o == Outcome::Reread) { reread = true; break; }
+            if (o != Outcome::Pressed) continue;
+
+            pressesOnScreen++;
+            if (++m_pressesSinceRetry >= RETRY_EVERY_PRESSES)
+            {
+                m_pressesSinceRetry = 0;
+                std::vector<std::wstring> missed = RetryCandidates(false);
+                if (!missed.empty())
+                {
+                    if (!RetryMissed(std::move(missed), true)) return false;
+                    // We have been elsewhere: read the screen afresh.
+                    settle = true;
+                    pressesOnScreen = 0;
+                    reread = true;
+                    break;
+                }
+            }
+        }
+
+        SweepPending();
+        if (reread) continue;
+        if (reachedStop) return true;
+
+        // Nothing left to press on this screen - move down.
+        screen++;
+        LogDetail(L"screen " + std::to_wstring(screen) + L" done at " + std::to_wstring(m_scrollPos)
+                  + L"px: " + std::to_wstring(items.size()) + L" rows realised, viewport "
+                  + RectText(vp)
+                  + (deferred ? (L", " + std::to_wstring(deferred) + L" row(s) wait for the next screen")
+                              : std::wstring()));
+
+        // Reuse this screen's reading as the scroll's "before" only if no
+        // press happened since; otherwise let it take a fresh one.
+        kuia::ScrollInfo si;
+        const kuia::ScrollResult sr = m_session.Scroll(true, &si, work.empty() ? &items : nullptr);
+        LogDetail(ScrollText(si, sr));
+
+        if (sr == kuia::ScrollResult::Moved)
+        {
+            // Provisional; the next reading anchors it exactly.
+            m_scrollPos += si.movedPx > 0 ? si.movedPx : si.targetPx;
+            noScrollStreak  = 0;
+            pressesOnScreen = 0;
+            settle          = true;
+            continue;
+        }
+
+        // A single unmoved scroll means nothing - the list is often just busy.
+        noScrollStreak++;
+        LogDetail(L"list did not advance (" + std::to_wstring(noScrollStreak) + L" of "
+                  + std::to_wstring(END_OF_LIBRARY_TRIES) + L" before assuming end of library)");
+        if (noScrollStreak >= END_OF_LIBRARY_TRIES)
+        {
+            LogUi(m_hDlg, L"Reached the end of the library.");
+            return true;
+        }
+        if (WaitInterruptible(SCROLL_RETRY_WAIT_MS)) return false;
+    }
+}
+
+NewAppRun::Outcome NewAppRun::PressFromScreen(const kuia::BookItem& item, const RECT& vp, bool slow)
+{
+    const std::wstring& asin  = item.asin;
+    const std::wstring& title = item.title;
+
+    SetCurrentBook(m_hDlg, title);
+
+    kuia::ClickInfo ci;
+    const kuia::ClickResult r = m_session.ClickDownload(asin, Timing(slow), &ci);
+
+    LogDetail(L"click " + asin + L" \"" + title + L"\" button=" + RectText(ci.buttonRect)
+              + L" point=(" + std::to_wstring(ci.point.x) + L"," + std::to_wstring(ci.point.y)
+              + L") hit=\"" + ci.hitTestId + L"\"" + (slow ? L" slow" : L"")
+              + L" -> " + kuia::ClickResultText(r));
+
+    switch (r)
+    {
+    case kuia::ClickResult::Ok:
+    {
+        Press& p   = m_presses[asin];
+        p.title    = title;
+        p.pos      = m_scrollPos + (item.itemRect.top - vp.top);
+        p.lastTick = GetTickCount64();
+        p.presses  = 1;
+        m_pending.insert(asin);
+        m_failures.erase(asin);
+        {
+            std::lock_guard<std::mutex> lock(g_progressMutex);
+            g_started++;
+            g_pending++;
+        }
+        LogUi(m_hDlg, L"Requested: " + title);
+        PostMessage(m_hDlg, WM_APP_PROGRESS, 0, 0);
+
+        // The configured delay between a press and the next one.
+        if (WaitInterruptible((DWORD)m_cfg.delaySec * 1000u)) return Outcome::Abort;
+        return Outcome::Pressed;
+    }
+
+    case kuia::ClickResult::NotForeground:
+        return Outcome::Reread;                 // KeepGoing() waits for Kindle
+
+    case kuia::ClickResult::Gone:
+        if (m_verify && m_content.Has(asin)) { CountAlreadyHad(item); return Outcome::Next; }
+        [[fallthrough]];   // the row moved under us
+    default:
+    {
+        // Transient: the row moved, or something covered it. Back off a little
+        // each time, and cap the retries so a stuck book cannot spin forever.
+        const int n = ++m_failures[asin];
+        if (n > CLICK_RETRY_LIMIT)
+        {
+            GiveUp(asin, title, kuia::ClickResultText(r));
+            return Outcome::Next;
+        }
+        LogDetail(L"will retry \"" + title + L"\" (attempt " + std::to_wstring(n)
+                  + L" of " + std::to_wstring(CLICK_RETRY_LIMIT) + L")");
+        if (WaitInterruptible(300u * (DWORD)n)) return Outcome::Abort;
+        return Outcome::Reread;
+    }
+    }
+}
+
+// ---- Going back for dropped presses ---------------------------------------
+
+// Books pressed but not on disk that Kindle has evidently passed by. Mid-run
+// that needs evidence (age, and later presses already on disk), because a
+// second press on a book still in Kindle's queue would cancel it. At the end
+// of the run the queue has drained, so everything still missing qualifies.
+std::vector<std::wstring> NewAppRun::RetryCandidates(bool endOfRun)
+{
+    SweepPending();
+
+    std::vector<ULONGLONG> onDiskTicks;   // press times of books now on disk
+    if (!endOfRun)
+    {
+        onDiskTicks.reserve(m_presses.size());
+        for (const auto& kv : m_presses)
+            if (kv.second.onDisk) onDiskTicks.push_back(kv.second.lastTick);
+        std::sort(onDiskTicks.begin(), onDiskTicks.end());
+    }
+
+    const ULONGLONG now = GetTickCount64();
+    std::vector<std::wstring> out;
+    for (const std::wstring& asin : m_pending)
+    {
+        const Press& p = m_presses[asin];
+        if (p.presses >= MAX_PRESSES_PER_BOOK) continue;
+        if (!endOfRun)
+        {
+            if (p.notFound > 0) continue;   // already looked for once and not found
+            if (now - p.lastTick < MISS_MIN_AGE_MS) continue;
+            const size_t later = onDiskTicks.end()
+                               - std::upper_bound(onDiskTicks.begin(), onDiskTicks.end(), p.lastTick);
+            if (later < MISS_LATER_ON_DISK) continue;
+        }
+        out.push_back(asin);
+    }
+    return out;
+}
+
+// Scroll until the list shows `pos` (viewport top) or, given an ASIN, until
+// that book's Download button is wholly on screen. Long distances go in one
+// jump; where we landed is read off rows seen before (Anchor), so the error
+// does not accumulate however far we go.
+NewAppRun::Nav NewAppRun::NavigateTo(LONGLONG pos, const std::wstring* asin)
+{
+    for (int step = 0; step < NAV_MAX_STEPS; step++)
+    {
+        if (!KeepGoing()) return Nav::Abort;
+
+        std::vector<kuia::BookItem> items;
+        RECT vp{};
+        if (!ReadScreen(&items, &vp, step > 0)) return StopRequested() ? Nav::Abort : Nav::NotFound;
+        const LONG vpH = vp.bottom - vp.top;
+
+        LONGLONG delta;
+        RECT btn{};
+        if (asin && m_session.GetDownloadButtonRect(*asin, &btn))
+        {
+            if (kuia::FullyInside(vp, btn)) return Nav::Found;
+            delta = (btn.top + btn.bottom) / 2 - (vp.top + vp.bottom) / 2;
+        }
+        else if (asin)
+        {
+            delta = pos - (m_scrollPos + vpH / 2);
+            // Its row should be on screen right now, and it shows no Download
+            // button: downloaded, downloading, or not where we left it.
+            if (delta > -vpH / 2 && delta < vpH / 2) return Nav::NotFound;
+        }
+        else
+        {
+            delta = pos - m_scrollPos;
+            if (delta > -vpH / 4 && delta < vpH / 4) return Nav::Found;
+        }
+
+        // Never ask for less than one notch, or a button sitting a few pixels
+        // off the edge would never move.
+        const LONGLONG notch = (LONGLONG)(m_session.PxPerNotch() + 0.5);
+        if (delta > -notch && delta < notch) delta = delta < 0 ? -notch : notch;
+        if (delta >  2000000000LL) delta =  2000000000LL;
+        if (delta < -2000000000LL) delta = -2000000000LL;
+
+        const int sent = m_session.ScrollBy((LONG)delta);
+        if (sent == 0) return Nav::NotFound;
+        m_scrollPos += (LONGLONG)(sent * m_session.PxPerNotch());   // provisional; Anchor corrects
+    }
+    return Nav::NotFound;
+}
+
+bool NewAppRun::RetryMissed(std::vector<std::wstring> asins, bool resumeAfter)
+{
+    LogUi(m_hDlg, L"Going back for " + std::to_wstring(asins.size())
+                  + L" book(s) Kindle has not downloaded...");
+
+    const LONGLONG resumePos = m_scrollPos;
+
+    // Nearest first: we are normally below them, so work upwards.
+    std::sort(asins.begin(), asins.end(),
+              [this](const std::wstring& a, const std::wstring& b)
+              { return m_presses[a].pos > m_presses[b].pos; });
+
+    for (const std::wstring& asin : asins)
+    {
+        if (StopRequested()) return false;
+
+        SweepPending();
+        if (!m_pending.count(asin)) continue;          // reached disk meanwhile
+
+        Press& p = m_presses[asin];
+        SetCurrentBook(m_hDlg, p.title + L" (retry)");
+
+        const Nav nav = NavigateTo(p.pos, &asin);
+        if (nav == Nav::Abort) return false;
+        if (nav == Nav::NotFound)
+        {
+            // No Download button where its row should be. That may simply mean
+            // Kindle is fetching it now, so it stays queued: it is only called
+            // missed if it never reaches disk. No more trips for it mid-run.
+            LogDetail(L"retry: could not find \"" + p.title + L"\" with a Download button near "
+                      + std::to_wstring(p.pos) + L"px");
+            p.notFound++;
+            continue;
+        }
+
+        kuia::ClickInfo ci;
+        const kuia::ClickResult r = m_session.ClickDownload(asin, Timing(true), &ci);
+        LogDetail(L"retry click " + asin + L" \"" + p.title + L"\" button=" + RectText(ci.buttonRect)
+                  + L" hit=\"" + ci.hitTestId + L"\" -> " + kuia::ClickResultText(r));
+
+        if (r == kuia::ClickResult::Ok)
+        {
+            p.presses++;
+            p.lastTick = GetTickCount64();
+            LogUi(m_hDlg, L"Requested again: " + p.title);
+            if (WaitInterruptible((DWORD)m_cfg.delaySec * 1000u)) return false;
+        }
+    }
+
+    if (resumeAfter)
+    {
+        SetCurrentBook(m_hDlg, L"(returning to where it left off)");
+        if (NavigateTo(resumePos, nullptr) == Nav::Abort) return false;
+        LogDetail(L"resumed at " + std::to_wstring(m_scrollPos) + L"px (left at "
+                  + std::to_wstring(resumePos) + L"px)");
+    }
+    return true;
+}
+
+// Wait until every pressed book is on disk, or Kindle has gone QUEUE_IDLE_MS
+// without finishing one. Returns false on stop.
+bool NewAppRun::DrainQueue()
+{
+    SweepPending();
+    if (m_pending.empty()) return true;
+
+    LogUi(m_hDlg, L"Waiting for Kindle to finish downloading " + std::to_wstring(m_pending.size())
+                  + L" book(s)...");
+    SetCurrentBook(m_hDlg, L"(waiting for Kindle's download queue)");
+
+    const ULONGLONG start = GetTickCount64();
+    for (;;)
+    {
+        if (WaitInterruptible(QUEUE_POLL_MS)) return false;
+        if (!m_session.IsAlive())
+        {
+            LogUi(m_hDlg, L"The Kindle window closed - stopping.");
+            m_closed = true;
+            return false;
+        }
+        SweepPending();
+        if (m_pending.empty()) return true;
+
+        const ULONGLONG now  = GetTickCount64();
+        const ULONGLONG last = (std::max)(start, m_lastDiskTick);
+        if (now - last >= QUEUE_IDLE_MS)
+        {
+            LogDetail(L"queue idle for " + std::to_wstring(QUEUE_IDLE_MS / 1000) + L"s with "
+                      + std::to_wstring(m_pending.size()) + L" book(s) not on disk");
+            return true;
+        }
+    }
+}
+
+void NewAppRun::Summary()
+{
+    SweepPending();
+
+    int confirmed, started, alreadyHad;
+    {
+        std::lock_guard<std::mutex> lock(g_progressMutex);
+        confirmed  = g_confirmed;
+        started    = g_started;
+        alreadyHad = g_alreadyHad;
+    }
+
+    if (!m_verify)
+    {
+        LogUi(m_hDlg, L"Finished. " + std::to_wstring(started) + L" book(s) requested "
+                      L"(not verified on disk).");
+        return;
+    }
+
+    // Stopped early: books still pending may yet arrive - Kindle keeps going.
+    // Ran to the end: the queue has drained, so what is pending was dropped.
+    const bool early = !m_drained;
+    std::vector<std::wstring> notOnDisk;
+    for (const std::wstring& asin : m_pending) notOnDisk.push_back(m_presses[asin].title);
+    std::sort(notOnDisk.begin(), notOnDisk.end());
+
+    if (!early && !notOnDisk.empty())
+    {
+        {
+            std::lock_guard<std::mutex> lock(g_progressMutex);
+            g_skipped += (int)notOnDisk.size();
+            g_pending -= (int)notOnDisk.size();
+        }
+        m_missed.insert(m_missed.end(), notOnDisk.begin(), notOnDisk.end());
+        m_pending.clear();
+        notOnDisk.clear();
+    }
+
+    LogUi(m_hDlg, L"Finished. " + std::to_wstring(confirmed) + L" downloaded (on disk), "
+                  + std::to_wstring(notOnDisk.size()) + L" still queued in Kindle, "
+                  + std::to_wstring(m_missed.size()) + L" missed, "
+                  + std::to_wstring(alreadyHad) + L" already downloaded.");
+
+    if (!notOnDisk.empty())
+    {
+        LogUi(m_hDlg, L"Kindle may still be fetching " + std::to_wstring(notOnDisk.size())
+                      + L" book(s); any it drops keep their Download button for the next run.");
+        for (const std::wstring& t : notOnDisk) g_log.Line(L"    not on disk yet: " + t);
+    }
+
+    if (!m_missed.empty())
+    {
+        LogUi(m_hDlg, L"Missed (still show a Download button - run again to pick them up):");
+        const size_t shown = (std::min)(m_missed.size(), (size_t)50);
+        for (size_t i = 0; i < shown; i++) LogUi(m_hDlg, L"    " + m_missed[i]);
+        if (shown < m_missed.size())
+            LogUi(m_hDlg, L"    ... and " + std::to_wstring(m_missed.size() - shown)
+                          + L" more - see the log file.");
+        for (size_t i = shown; i < m_missed.size(); i++) g_log.Line(L"    missed: " + m_missed[i]);
     }
 }
 
 static void WorkerProcNewApp(HWND hDlg, RunConfig cfg)
 {
-    kuia::Session session;
-    std::wstring err;
-
-    g_log.Line(L"=== Run started: new Kindle app (UI Automation) ===");
-    g_log.Line(L"delay=" + std::to_wstring(cfg.delaySec) + L"s  stop-at-title="
-               + (cfg.stopAtTitle ? (L"\"" + cfg.stopTitle + L"\"") : std::wstring(L"(off)")));
-
-    if (!session.Initialize(&err) || !session.Attach(&err))
-    {
-        LogUi(hDlg, L"Cannot start: " + err);
-        PostMessage(hDlg, WM_APP_SET_STATE, (WPARAM)Stopped, 0);
-        return;
-    }
-
-    LogUi(hDlg, L"Attached to the Kindle app.");
-    if (cfg.stopAtTitle)
-        LogUi(hDlg, L"Will stop when it reaches: " + cfg.stopTitle);
-
-    PostMessage(hDlg, WM_APP_SET_STATE, (WPARAM)Running, 0);
-
-    // Never press the same book's Download button twice - a second press
-    // cancels the transfer that the first one started.
-    std::unordered_set<std::wstring>        attempted;
-    std::unordered_set<std::wstring>        pending;   // pressed, not yet confirmed done
-    std::unordered_set<std::wstring>        counted;   // rows already tallied as "already had"
-    std::unordered_map<std::wstring, int>   retries;   // transient click failures per book
-    bool waitingAnnounced = false;
-    int  noScrollStreak   = 0;
-    bool finished         = false;
-    int  screen           = 0;
-
-    while (!StopRequested() && !finished)
-    {
-        if (WaitInterruptible(0)) break;          // honours pause
-
-        if (!session.IsAlive())
-        {
-            LogUi(hDlg, L"The Kindle window closed - stopping.");
-            break;
-        }
-
-        if (!WaitUntilKindleActive(hDlg, session, waitingAnnounced)) break;
-
-        std::vector<kuia::BookItem> items;
-        if (!session.SnapshotItems(&items, &err))
-        {
-            LogUi(hDlg, L"Could not read the library list: " + err);
-            break;
-        }
-
-        RECT viewport{};
-        const bool haveViewport = session.GetViewport(&viewport);
-
-        // Choose the next book, scanning the visible rows from the top down.
-        //
-        // We deliberately re-read the list before every press instead of
-        // working through a whole screenful from one reading: this library
-        // re-sorts itself as downloads complete, so a rectangle more than a few
-        // seconds old can point at a different book entirely.
-        const kuia::BookItem* target = nullptr;
-        int deferred = 0;
-
-        for (const kuia::BookItem& item : items)
-        {
-            if (haveViewport)
-            {
-                const LONG centreY = (item.itemRect.top + item.itemRect.bottom) / 2;
-                if (centreY < viewport.top || centreY > viewport.bottom) continue;
-            }
-
-            if (cfg.stopAtTitle && kuia::MatchesStopTitle(item, cfg.stopTitle))
-            {
-                LogUi(hDlg, L"Reached the stop title: " + item.title);
-                LogUi(hDlg, L"Stopping without downloading it.");
-                finished = true;
-                break;
-            }
-
-            if (!item.needsDownload)
-            {
-                if (counted.insert(item.title).second)
-                {
-                    std::lock_guard<std::mutex> lock(g_progressMutex);
-                    g_alreadyHad++;
-                }
-                continue;
-            }
-
-            if (item.asin.empty() || attempted.count(item.asin)) continue;
-
-            // Half-visible rows wait for the next screen, which overlaps this
-            // one by a couple of rows. That is not a failure, so it is not a
-            // "skip" - it was reporting these as skipped that made the counter
-            // look alarming.
-            if (haveViewport && !ButtonFullyVisible(item.downloadRect, viewport))
-            {
-                deferred++;
-                continue;
-            }
-
-            target = &item;
-            break;
-        }
-
-        if (finished || StopRequested()) break;
-
-        if (target)
-        {
-            const std::wstring asin  = target->asin;
-            const std::wstring title = target->title;
-
-            attempted.insert(asin);
-            SetCurrentBook(hDlg, title);
-
-            if (!WaitUntilKindleActive(hDlg, session, waitingAnnounced)) break;
-
-            kuia::ClickInfo ci;
-            const kuia::ClickResult r = session.ClickDownload(asin, &ci);
-
-            LogDetail(L"click " + asin + L" \"" + title + L"\" button=" + RectText(ci.buttonRect)
-                      + L" point=(" + std::to_wstring(ci.point.x) + L"," + std::to_wstring(ci.point.y)
-                      + L") hit=\"" + ci.hitTestId + L"\" -> " + kuia::ClickResultText(r));
-
-            if (r == kuia::ClickResult::Ok)
-            {
-                {
-                    std::lock_guard<std::mutex> lock(g_progressMutex);
-                    g_started++;
-                }
-                retries.erase(asin);
-
-                // The delay doubles as a verification budget: rather than
-                // sleeping blind, spend it watching for the Download button to
-                // vanish, which is this app's "finished" signal. Books that
-                // need longer keep downloading in the background.
-                const int done = WaitForDownloadToClear(session, asin,
-                                                        (DWORD)cfg.delaySec * 1000u);
-                if (done < 0) break;
-
-                if (done == 1)
-                {
-                    {
-                        std::lock_guard<std::mutex> lock(g_progressMutex);
-                        g_confirmed++;
-                    }
-                    LogUi(hDlg, L"Downloaded: " + title);
-                }
-                else
-                {
-                    pending.insert(asin);
-                    LogUi(hDlg, L"Downloading: " + title);
-                }
-            }
-            else if (r == kuia::ClickResult::Gone)
-            {
-                if (counted.insert(title).second)
-                {
-                    std::lock_guard<std::mutex> lock(g_progressMutex);
-                    g_alreadyHad++;
-                }
-            }
-            else
-            {
-                // Transient: the row moved, or something covered it. Allow a
-                // few retries before giving up and calling it skipped, but cap
-                // them so a genuinely stuck book cannot spin the loop forever.
-                const int n = ++retries[asin];
-                if (n <= CLICK_RETRY_LIMIT)
-                {
-                    attempted.erase(asin);
-                    LogDetail(L"will retry \"" + title + L"\" (attempt " + std::to_wstring(n)
-                              + L" of " + std::to_wstring(CLICK_RETRY_LIMIT) + L")");
-                }
-                else
-                {
-                    {
-                        std::lock_guard<std::mutex> lock(g_progressMutex);
-                        g_skipped++;
-                    }
-                    LogUi(hDlg, L"Skipped '" + title + L"' - " + kuia::ClickResultText(r));
-                }
-            }
-
-            PostMessage(hDlg, WM_APP_PROGRESS, 0, 0);
-            SweepPending(hDlg, session, pending);
-            continue;                       // re-read the list for the next book
-        }
-
-        // Nothing left to press on this screen - move down.
-        SweepPending(hDlg, session, pending);
-
-        screen++;
-        LogDetail(L"screen " + std::to_wstring(screen) + L" done: " + std::to_wstring(items.size())
-                  + L" rows realised, viewport " + (haveViewport ? RectText(viewport) : L"(unknown)")
-                  + (deferred ? (L", " + std::to_wstring(deferred) + L" row(s) wait for the next screen")
-                              : std::wstring()));
-
-        // Advance. A single unmoved scroll means nothing - the list is often
-        // just busy - so retry before concluding the library has ended.
-        kuia::ScrollInfo si;
-        const kuia::ScrollResult sr = session.ScrollDown(&si);
-
-        LogDetail(L"scroll: moved=" + std::to_wstring(si.movedPx) + L"px target="
-                  + std::to_wstring(si.targetPx) + L"px notches=" + std::to_wstring(si.notchesSent)
-                  + L" px/notch=" + std::to_wstring((int)(si.pxPerNotch + 0.5))
-                  + L" row=" + std::to_wstring(si.rowHeight)
-                  + L" view=" + std::to_wstring(si.viewHeight)
-                  + (si.usedPattern ? L" (scroll pattern)" : L" (wheel)")
-                  + L" -> " + (sr == kuia::ScrollResult::Moved   ? L"moved"
-                             : sr == kuia::ScrollResult::NotMoved ? L"did not move"
-                                                                  : L"failed"));
-
-        if (sr == kuia::ScrollResult::Moved)
-        {
-            noScrollStreak = 0;
-            continue;
-        }
-
-        noScrollStreak++;
-        LogDetail(L"list did not advance (" + std::to_wstring(noScrollStreak) + L" of "
-                  + std::to_wstring(END_OF_LIBRARY_TRIES) + L" before assuming end of library)");
-
-        if (noScrollStreak >= END_OF_LIBRARY_TRIES)
-        {
-            LogUi(hDlg, L"Reached the end of the library.");
-            break;
-        }
-
-        if (WaitInterruptible(SCROLL_RETRY_WAIT_MS)) break;
-    }
-
-    SetCurrentBook(hDlg, L"");
-    {
-        std::lock_guard<std::mutex> lock(g_progressMutex);
-        LogUi(hDlg, L"Finished. " + std::to_wstring(g_confirmed) + L" downloaded, "
-                  + std::to_wstring(g_started - g_confirmed) + L" still finishing, "
-                  + std::to_wstring(g_skipped) + L" skipped.");
-    }
-    g_log.Line(L"=== Run ended ===");
-    PostMessage(hDlg, WM_APP_SET_STATE, (WPARAM)Stopped, 0);
+    NewAppRun run(hDlg, cfg);
+    run.Run();
 }
 
 // ===========================================================================
@@ -738,21 +1261,26 @@ static void WorkerProcClassic(HWND hDlg, RunConfig cfg)
 static void StartRun(HWND hDlg, const RunConfig& cfg)
 {
     ResetProgress();
-    g_hStopEvent  = CreateEvent(NULL, TRUE, FALSE, NULL);  // not signalled
-    g_hPauseEvent = CreateEvent(NULL, TRUE, TRUE,  NULL);  // signalled = running
+    g_classicRun = !cfg.useNewApp;
+    ResetEvent(g_hStopEvent);   // not signalled
+    SetEvent(g_hPauseEvent);    // signalled = running
     g_workerThread = std::thread(cfg.useNewApp ? WorkerProcNewApp : WorkerProcClassic,
                                  hDlg, cfg);
 }
 
 static void RequestStop()
 {
-    if (g_hStopEvent)  SetEvent(g_hStopEvent);
-    if (g_hPauseEvent) SetEvent(g_hPauseEvent);  // unblock any pause wait
+    SetEvent(g_hStopEvent);
+    SetEvent(g_hPauseEvent);  // unblock any pause wait
+}
+
+static bool IsPaused()
+{
+    return WaitForSingleObject(g_hPauseEvent, 0) == WAIT_TIMEOUT;
 }
 
 static void SetPaused(bool paused)
 {
-    if (!g_hPauseEvent) return;
     if (paused) ResetEvent(g_hPauseEvent);
     else        SetEvent(g_hPauseEvent);
 }
@@ -760,8 +1288,6 @@ static void SetPaused(bool paused)
 static void JoinWorker()
 {
     if (g_workerThread.joinable()) g_workerThread.join();
-    if (g_hStopEvent)  { CloseHandle(g_hStopEvent);  g_hStopEvent  = NULL; }
-    if (g_hPauseEvent) { CloseHandle(g_hPauseEvent); g_hPauseEvent = NULL; }
 }
 
 // Free any log messages the worker posted but the dialog never processed.
@@ -792,21 +1318,27 @@ static void AddLogLine(HWND hDlg, const std::wstring& text)
 
 static void RefreshProgress(HWND hDlg)
 {
-    int confirmed, started, alreadyHad, skipped;
+    int confirmed, started, pending, alreadyHad, skipped;
+    bool classic;
     std::wstring current;
     {
         std::lock_guard<std::mutex> lock(g_progressMutex);
         confirmed  = g_confirmed;
         started    = g_started;
+        pending    = g_pending;
         alreadyHad = g_alreadyHad;
         skipped    = g_skipped;
         current    = g_currentBook;
+        classic    = g_classicRun;
     }
 
-    std::wstring counts = L"Downloaded: " + std::to_wstring(confirmed)
-                        + L"    In progress: " + std::to_wstring(started - confirmed)
-                        + L"    Already had: " + std::to_wstring(alreadyHad)
-                        + L"    Skipped: " + std::to_wstring(skipped);
+    // Classic mode cannot see what happened, so it only counts keystrokes.
+    std::wstring counts = classic
+        ? L"Books sent to Kindle: " + std::to_wstring(started)
+        : L"Downloaded: " + std::to_wstring(confirmed)
+          + L"    Queued: " + std::to_wstring(pending)
+          + L"    Already had: " + std::to_wstring(alreadyHad)
+          + L"    Missed: " + std::to_wstring(skipped);
     SetDlgItemText(hDlg, IDC_COUNTS_LABEL, counts.c_str());
 
     std::wstring cur = current.empty() ? std::wstring(L"") : (L"Current: " + current);
@@ -839,10 +1371,12 @@ static void UpdateUiState(HWND hDlg, AppState state)
     EnableWindow(GetDlgItem(hDlg, IDC_DELAY_SPIN),       canSelect ? TRUE : FALSE);
     EnableWindow(GetDlgItem(hDlg, IDC_MODE_NEW),         canSelect ? TRUE : FALSE);
     EnableWindow(GetDlgItem(hDlg, IDC_MODE_CLASSIC),     canSelect ? TRUE : FALSE);
-    EnableWindow(GetDlgItem(hDlg, IDC_STOP_TITLE_CHECK), canSelect ? TRUE : FALSE);
 
+    // Stopping at a title is a new-app feature; keep it off in classic mode
+    // even when a run ends and the rest of the controls come back.
     const bool stopTitleOn = IsDlgButtonChecked(hDlg, IDC_STOP_TITLE_CHECK) == BST_CHECKED;
     const bool newMode     = IsDlgButtonChecked(hDlg, IDC_MODE_NEW) == BST_CHECKED;
+    EnableWindow(GetDlgItem(hDlg, IDC_STOP_TITLE_CHECK), (canSelect && newMode) ? TRUE : FALSE);
     EnableWindow(GetDlgItem(hDlg, IDC_STOP_TITLE_EDIT),
                  (canSelect && stopTitleOn && newMode) ? TRUE : FALSE);
 
@@ -872,6 +1406,18 @@ static std::wstring GetDlgText(HWND hDlg, int id)
     return s;
 }
 
+// Stop any run and close. The worker may be inside a UI Automation call to a
+// busy Kindle for a few seconds; hide first so the app does not look hung.
+static void ExitApp(HWND hDlg)
+{
+    ShowWindow(hDlg, SW_HIDE);
+    RequestStop();
+    JoinWorker();
+    DrainPendingLogs(hDlg);
+    g_log.Close();
+    EndDialog(hDlg, 0);
+}
+
 // ---------------------------------------------------------------------------
 // Dialog procedure
 // ---------------------------------------------------------------------------
@@ -899,6 +1445,9 @@ INT_PTR CALLBACK MainDlgProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPar
     {
         AppState newState = (AppState)wParam;
         if (newState == Stopped) JoinWorker();
+        // The worker reports Running/Waiting without knowing the user has
+        // paused in the meantime; keep showing Paused until they resume.
+        else if (IsPaused()) newState = Paused;
         UpdateUiState(hDlg, newState);
         RefreshProgress(hDlg);
         return TRUE;
@@ -965,6 +1514,8 @@ INT_PTR CALLBACK MainDlgProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPar
         }
 
         case IDC_PAUSE:
+            if (g_state != Running && g_state != Paused && g_state != WaitingForKindle)
+                return TRUE;
             if (g_state == Paused)
             {
                 SetPaused(false);
@@ -987,21 +1538,13 @@ INT_PTR CALLBACK MainDlgProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPar
 
         case IDC_EXIT_BTN:
         case IDCANCEL:
-            RequestStop();
-            JoinWorker();
-            DrainPendingLogs(hDlg);
-            g_log.Close();
-            EndDialog(hDlg, 0);
+            ExitApp(hDlg);
             return TRUE;
         }
         return FALSE;
 
     case WM_CLOSE:
-        RequestStop();
-        JoinWorker();
-        DrainPendingLogs(hDlg);
-        g_log.Close();
-        EndDialog(hDlg, 0);
+        ExitApp(hDlg);
         return TRUE;
     }
     return FALSE;
@@ -1014,8 +1557,12 @@ LRESULT CALLBACK KeyboardProc(int nCode, WPARAM wParam, LPARAM lParam)
 {
     if (nCode == HC_ACTION && wParam == WM_KEYDOWN)
     {
-        if (reinterpret_cast<KBDLLHOOKSTRUCT*>(lParam)->vkCode == VK_F9)
+        if (reinterpret_cast<KBDLLHOOKSTRUCT*>(lParam)->vkCode == VK_F9
+            && WaitForSingleObject(g_hStopEvent, 0) == WAIT_TIMEOUT)
+        {
+            g_log.Line(L"-- stop requested (F9) --");
             RequestStop();
+        }
     }
     return CallNextHookEx(NULL, nCode, wParam, lParam);
 }

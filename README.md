@@ -2,6 +2,27 @@
 
 Bulk-downloads your Kindle library so you are not clicking one book at a time.
 
+# 13 December, 2026 Update — verified downloads, dropped presses retried
+
+A run against a real library showed the new Kindle app silently ignoring about a third of the
+Download presses — mostly the first few after each scroll, while it is still drawing the new rows —
+and the downloader believing they had worked. Now:
+
+- **A book only counts as Downloaded once it is in Kindle's content folder on disk.** A vanished
+  Download button proved nothing: the list unloads rows a few screens away.
+- **Fewer presses are dropped.** Each new screen is given time to settle before its first press,
+  and the first presses on a screen hover longer.
+- **Dropped presses are retried.** The app remembers where every book sits in the list. Every 150
+  presses it jumps straight back to books Kindle has clearly passed by, presses them again, and
+  jumps back; at the end it waits for Kindle's queue to empty and does the same for anything still
+  missing. Books it still could not get are listed by title.
+- **Much less load on Kindle**, which matters on a 36,000-book library: the list is read once per
+  screen instead of before every press, and nothing polls Kindle while waiting.
+
+The counters are now **Downloaded** (on disk), **Queued**, **Already had** and **Missed**. Sort the
+library by **Title** or **Author** — under Recent it re-orders itself and books cannot be found
+again.
+
 # 10 September, 2026 Update — support for the new Kindle app
 
 Amazon's current Kindle app (the one from the Microsoft Store) is a completely different program
@@ -23,16 +44,14 @@ accessibility layer. That means the downloader can:
    something like `The Unwritten Book: An Investigation by Samantha Hunt`. Matching ignores case
    and spacing, and understands that the app lists authors surname-first, so a fragment of the
    title is enough. The run stops **without** downloading that book.
-4. **Confirm the download actually happened.** The Download button disappears when a book finishes,
-   so instead of sleeping blind, the app spends your Delay watching for exactly that. A book is
-   only counted as *Downloaded* once it is confirmed; anything slower is reported as *In progress*
-   and left to Kindle, which finishes it in the background.
+4. **Confirm the download actually happened** — see the 13 December update above: by finding the
+   book in Kindle's content folder.
 5. **Never click blindly.** Every press is aimed at a button located by ASIN and then hit-tested,
    so if Kindle is not in front, or a row has moved, or something is covering the window, the app
    waits or retries and says so instead of clicking into whatever is underneath.
 
-There is an on-screen activity log, the current book, and live counters — **Downloaded** (confirmed),
-**In progress**, **Already had**, and **Skipped** (which should normally be zero).
+There is an on-screen activity log, the current book, and live counters — **Downloaded** (on disk),
+**Queued**, **Already had**, and **Missed**.
 
 ### Log file
 

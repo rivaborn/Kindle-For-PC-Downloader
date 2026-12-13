@@ -4,7 +4,8 @@ Written 2026-12-13 on Predator_Helios, to continue on **Alien-3070-TI** (192.168
 the failing run happened and where the Kindle app can actually be driven (UI Automation cannot
 see the Kindle window from an SSH session, so testing has to happen at that desktop).
 
-Nothing in the code has been changed yet. This file is the only change.
+Section 5 has the current status; the code changes described there are on branch
+`fix/uia-verify-on-disk`.
 
 ---
 
@@ -82,32 +83,45 @@ of the dropped clicks were counted as successes.
   `marked.txt`, `kcontent.csv`) are on Predator_Helios in `build\alien-logs\` (untracked).
   On the Alien the originals are still in `%LOCALAPPDATA%\KindleDownloader\logs\`.
 
-## 5. Next steps
+## 5. Status (2026-12-13, Alien-3070-TI, branch `fix/uia-verify-on-disk`, not yet committed)
 
-### 5a. Confirm the cause (before coding)
-1. While a run is in progress, or by clicking by hand right after scrolling, check whether a
-   Download button changes in any way in UIA once its click is accepted (Name, a progress
-   element, a new automation id). If it does, that is the quick "the click registered"
-   signal we lack, and it would let us retry dropped clicks right away.
-2. Quick experiment: raise `kHoverSettleMs` to ~500 ms and/or add a settle wait after each
-   scroll, run a few screens, and compare the miss rate against `Content\` as in section 2.
+Implemented (all of 5b; builds clean at /W4, release + debug, and via the .vcxproj):
 
-### 5b. Fix (proposed, in order of value)
-1. **Use the disk for verification instead of the button.** Resolve the Kindle content folder (the package
-   folder under `%LOCALAPPDATA%\Packages\AMZNKindle.AmazonKindleReadingApp_*\LocalState\Classic\Content`)
-   and count a book as downloaded only when `<ASIN>_EBOK` exists. Keep `pending` until then.
-   At the end of the run (optionally after waiting for the queue to drain), report the books still
-   missing as Skipped and list their titles in the log.
-   Also stop treating "button not found" as finished when the row itself is no longer realised.
-2. **Wait for the list to settle after a scroll / at start.** Before the first click on a new
-   screen, wait until two `SnapshotItems` reads a few hundred ms apart agree (same rows, same
-   rectangles), and use a longer hover for the first few clicks after a scroll.
-3. **Optional retry pass.** Once the queue is idle (no new `Content` folders for ~30 s and no
-   pending), scroll to the top and click only clicked-but-not-on-disk ASINs. Beware: pressing
-   a book's Download button a second time cancels a transfer that has started, so retry only books that are
-   definitely not queued (see 5a.1).
+1. **Disk verification** — `KindleContent.h/.cpp` finds the content folder; a book counts as
+   Downloaded only when `<ASIN>_*` exists there. `HasDownloadButton` is gone; nothing polls Kindle
+   while waiting. Counters are now Downloaded / Queued / Already had / Missed.
+2. **Settle + patient presses** — before the first press on a newly scrolled screen, wait until two
+   list readings 400 ms apart agree (max 6 s; only on screens that have something to press). First
+   3 presses per screen: 700 ms hover + 250 ms after release; others 250 / 80 ms.
+3. **Retries without re-walking a 36,000-book library** — every visible row gets a list position
+   (anchored from previously seen rows, so long jumps are exact). Every 150 presses the run jumps
+   back to books pressed >= 6 min ago with >= 15 later presses already on disk, presses them again
+   (max 3 presses per book), and jumps back. At the end: drain the queue (90 s with nothing new on
+   disk), retry everything missing, twice; then list missed titles.
 
-### 5c. How to measure a run (PowerShell, on the Alien)
+Also fixed in the review: list read once per screen instead of before every press; cached list
+element and list-scoped button searches; 8 s UIA transaction timeout; up to 5 min wait for a big
+library to load; one failed list read no longer ends a run; stop/pause events no longer closed under
+the F9 hook thread; Paused no longer overwritten by worker state posts; stop-title checkbox no longer
+re-enabled in classic mode; Exit hides the window before joining; log no longer FlushFileBuffers per
+line; `build.bat` no longer `taskkill`s every KindleDownloader.exe (it would kill the deployed copy
+in `C:\KindleDownloader`); `.vcxproj` now builds KindleUia/KindleContent with C++17; empty
+`KWindow.cpp` removed.
+
+Learned: Kindle's `Content\book_asset.db` (SQLite; tables Book, Asset, DownloadState: Not started /
+In progress / Error / Complete) held exactly the 180 on-disk books, none of the 98 dropped ones.
+If a Book row appears *at press time*, it would be a fast "press accepted" signal — untested.
+
+### Next
+- **Live test at the Alien desktop** (moves the mouse; needs the user's OK): run a few hundred books
+  sorted by Title, then measure with 5c. Check the log for `list settled after`, `retry click`,
+  `resumed at`, and that the miss rate after scrolls has dropped.
+- Test 5a.1 cheaply: press one book by hand and copy `book_asset.db` immediately — is there a Book
+  row before the folder appears?
+- Deploying means replacing `C:\KindleDownloader\KindleDownloader.exe` (the old build is still
+  running there, idle) — ask first.
+
+## 6. How to measure a run (5c) (PowerShell, on the Alien)
 ```powershell
 $log = Get-ChildItem "$env:LOCALAPPDATA\KindleDownloader\logs" | Sort-Object LastWriteTime | Select-Object -Last 1
 $c   = Get-ChildItem "$env:LOCALAPPDATA\Packages\AMZNKindle.AmazonKindleReadingApp_*\LocalState\Classic\Content" -Directory
@@ -118,7 +132,7 @@ $clicked = Select-String -Path $log.FullName -Pattern ' click (\w+) .*-> ok' |
 $clicked | Where-Object { $_ -notin $disk }   # the dropped ones
 ```
 
-## 6. Workaround until it's fixed
+## 7. Workaround (old build only)
 The missed books still show their Download button, so another run picks them up. First wait for
 the Kindle download queue to finish (no new `Content` folders), then scroll the library to the
 top and Start again. Each pass will miss ~⅓ again, so expect 2–3 passes.

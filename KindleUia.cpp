@@ -10,7 +10,11 @@
 //    only thing that presses a button.
 //  * That click needs a hover first: move the pointer, let React Native see
 //    pointer-enter, and only then press. Pressing immediately after the move is
-//    silently ignored.
+//    silently ignored - and so is a press that arrives while the app is still
+//    busy rendering rows after a scroll, which is why the caller passes a
+//    longer ClickTiming for the first clicks on a new screen. A dropped press
+//    looks exactly like a good one from here (the hit-test passes, SendInput
+//    succeeds); only the book's content folder appearing proves it worked.
 //  * ScrollPattern works, but VerticalScrollPercent is stuck at 0, so list
 //    movement has to be detected by comparing which rows are realised. The
 //    pattern also intermittently does nothing while the list is busy, hence the
@@ -33,15 +37,22 @@ namespace kuia {
 // ---------------------------------------------------------------------------
 namespace {
 
-// React Native needs to process pointer-enter before it accepts a press.
-constexpr DWORD kHoverSettleMs   = 150;
-// How long the button stays held down.
+// How long the button stays held down. (Hover and after-release times come
+// from the caller's ClickTiming.)
 constexpr DWORD kPressHoldMs     = 90;
-// Pause after releasing, before we move the pointer back.
-constexpr DWORD kAfterReleaseMs  = 60;
 // A button closer than this to the viewport edge is treated as off-screen; it
 // may be clipped even though its rectangle looks valid.
 constexpr LONG  kViewportMarginPx = 4;
+// Mouse-wheel step assumed before the first measurement (100% DPI).
+constexpr double kDefaultPxPerNotch = 48.0;
+// ScrollBy sends long jumps in bursts this big, with a pause between, so a busy
+// list is not handed one enormous wheel delta it may coalesce or drop.
+constexpr int   kWheelBurstNotches = 20;
+constexpr DWORD kWheelBurstGapMs   = 40;
+// Cap on how long one UI Automation call may block. The default is long
+// enough that a busy Kindle could freeze Stop and Exit for many seconds.
+constexpr DWORD kUiaTransactionTimeoutMs = 8000;
+constexpr DWORD kUiaConnectionTimeoutMs  = 3000;
 // How long to let the list settle after asking it to scroll.
 constexpr DWORD kScrollSettleMs   = 700;
 // ElementFromPoint returns nothing while the list is re-rendering, so the
@@ -93,15 +104,15 @@ bool PressButton(DWORD flag)
     return SendInput(1, &in, sizeof(INPUT)) == 1;
 }
 
-bool RectContains(const RECT& outer, const RECT& inner, LONG margin)
+} // namespace
+
+bool FullyInside(const RECT& outer, const RECT& inner, LONG margin)
 {
     return inner.left   >= outer.left   + margin
         && inner.top    >= outer.top    + margin
         && inner.right  <= outer.right  - margin
         && inner.bottom <= outer.bottom - margin;
 }
-
-} // namespace
 
 const wchar_t* ClickResultText(ClickResult r)
 {
@@ -123,6 +134,7 @@ Session::Session() = default;
 
 Session::~Session()
 {
+    if (m_flat)     m_flat->Release();
     if (m_cache)    m_cache->Release();
     if (m_itemCond) m_itemCond->Release();
     if (m_root)     m_root->Release();
@@ -146,6 +158,14 @@ bool Session::Initialize(std::wstring* err)
     {
         if (err) *err = L"UI Automation is unavailable on this system.";
         return false;
+    }
+
+    IUIAutomation2* ua2 = nullptr;
+    if (SUCCEEDED(m_ua->QueryInterface(__uuidof(IUIAutomation2), (void**)&ua2)) && ua2)
+    {
+        ua2->put_TransactionTimeout(kUiaTransactionTimeoutMs);
+        ua2->put_ConnectionTimeout(kUiaConnectionTimeoutMs);
+        ua2->Release();
     }
 
     // Condition reused for every library-row lookup.
@@ -175,8 +195,10 @@ bool Session::Initialize(std::wstring* err)
     return true;
 }
 
-bool Session::Attach(std::wstring* err)
+bool Session::Attach(std::wstring* err, bool* listMissing)
 {
+    if (listMissing) *listMissing = false;
+    if (m_flat) { m_flat->Release(); m_flat = nullptr; }
     if (m_root) { m_root->Release(); m_root = nullptr; }
     m_hwnd = nullptr;
 
@@ -221,6 +243,7 @@ bool Session::Attach(std::wstring* err)
     IUIAutomationElement* flat = FlatList();
     if (!flat)
     {
+        if (listMissing) *listMissing = true;
         if (err) *err = L"The library list was not found. Switch the Kindle app to your Library "
                         L"(not a book or the store) and try again.";
         return false;
@@ -254,7 +277,38 @@ IUIAutomationElement* Session::FindByAutomationId(IUIAutomationElement* root,
 
 IUIAutomationElement* Session::FlatList() const
 {
-    return FindByAutomationId(m_root, kFlatListId, TreeScope_Descendants);
+    // Reuse the cached element while it is still live. Reading its rectangle is
+    // one cheap cross-process call; a stale element (the user opened a book, the
+    // app rebuilt its library page) fails it or reports an empty rectangle.
+    if (m_flat)
+    {
+        RECT r{};
+        if (SUCCEEDED(m_flat->get_CurrentBoundingRectangle(&r))
+            && r.right > r.left && r.bottom > r.top)
+        {
+            m_flat->AddRef();
+            return m_flat;
+        }
+        m_flat->Release();
+        m_flat = nullptr;
+    }
+
+    m_flat = FindByAutomationId(m_root, kFlatListId, TreeScope_Descendants);
+    if (m_flat) m_flat->AddRef();
+    return m_flat;
+}
+
+IUIAutomationElement* Session::FindDownloadButton(const std::wstring& asin) const
+{
+    // Search the list rather than the whole window: the button can only be in
+    // a library row, and the window holds a great deal more than the list.
+    IUIAutomationElement* flat = FlatList();
+    if (!flat) return nullptr;
+
+    const std::wstring id = kDownloadPrefix + asin;
+    IUIAutomationElement* btn = FindByAutomationId(flat, id.c_str(), TreeScope_Descendants);
+    flat->Release();
+    return btn;
 }
 
 bool Session::IsForeground() const
@@ -307,12 +361,16 @@ bool Session::GetViewport(RECT* out) const
     return r.right > r.left && r.bottom > r.top;
 }
 
-bool Session::HasDownloadButton(const std::wstring& asin) const
+bool Session::GetDownloadButtonRect(const std::wstring& asin, RECT* out) const
 {
-    std::wstring id = kDownloadPrefix + asin;
-    IUIAutomationElement* btn = FindByAutomationId(m_root, id.c_str(), TreeScope_Descendants);
+    IUIAutomationElement* btn = FindDownloadButton(asin);
     if (!btn) return false;
+
+    RECT r{};
+    const HRESULT hr = btn->get_CurrentBoundingRectangle(&r);
     btn->Release();
+    if (FAILED(hr) || r.right <= r.left || r.bottom <= r.top) return false;
+    if (out) *out = r;
     return true;
 }
 
@@ -433,7 +491,8 @@ bool Session::SnapshotItems(std::vector<BookItem>* out, std::wstring* err)
     return true;
 }
 
-ClickResult Session::ClickDownload(const std::wstring& asin, ClickInfo* info)
+ClickResult Session::ClickDownload(const std::wstring& asin, const ClickTiming& timing,
+                                   ClickInfo* info)
 {
     if (info) *info = ClickInfo{};
 
@@ -444,8 +503,8 @@ ClickResult Session::ClickDownload(const std::wstring& asin, ClickInfo* info)
     if (!fg) return ClickResult::NotForeground;
 
     // Re-resolve the button now: the list may have moved since the snapshot.
-    std::wstring id = kDownloadPrefix + asin;
-    IUIAutomationElement* btn = FindByAutomationId(m_root, id.c_str(), TreeScope_Descendants);
+    const std::wstring id = kDownloadPrefix + asin;
+    IUIAutomationElement* btn = FindDownloadButton(asin);
     if (!btn) return ClickResult::Gone;
 
     RECT r{};
@@ -457,7 +516,7 @@ ClickResult Session::ClickDownload(const std::wstring& asin, ClickInfo* info)
     if (info) info->buttonRect = r;
 
     RECT viewport{};
-    const bool inside = !GetViewport(&viewport) || RectContains(viewport, r, kViewportMarginPx);
+    const bool inside = !GetViewport(&viewport) || FullyInside(viewport, r, kViewportMarginPx);
     if (info) info->insideViewport = inside;
     if (!inside) return ClickResult::OffScreen;
 
@@ -469,7 +528,7 @@ ClickResult Session::ClickDownload(const std::wstring& asin, ClickInfo* info)
     const bool haveSaved = GetCursorPos(&saved) != FALSE;
 
     MovePointer(cx, cy);
-    Sleep(kHoverSettleMs);   // React Native must see pointer-enter first
+    Sleep(timing.hoverMs);   // React Native must see pointer-enter first
 
     // Confirm the button really is the topmost thing at that point. This is
     // what stops us clicking into another application if focus moved or a
@@ -529,7 +588,10 @@ ClickResult Session::ClickDownload(const std::wstring& asin, ClickInfo* info)
     bool sent = PressButton(MOUSEEVENTF_LEFTDOWN);
     Sleep(kPressHoldMs);
     sent = PressButton(MOUSEEVENTF_LEFTUP) && sent;
-    Sleep(kAfterReleaseMs);
+    // Leave the pointer on the button for a moment: moving it away at once
+    // sends pointer-leave, and a busy React Native thread that has not yet
+    // handled the release would then see the press cancelled.
+    Sleep(timing.afterReleaseMs);
 
     if (haveSaved) SetCursorPos(saved.x, saved.y);
 
@@ -602,7 +664,7 @@ bool Session::WheelScroll(int notches)
     INPUT in{};
     in.type         = INPUT_MOUSE;
     in.mi.dwFlags   = MOUSEEVENTF_WHEEL;
-    in.mi.mouseData = (DWORD)(-WHEEL_DELTA * notches);   // negative scrolls down
+    in.mi.mouseData = (DWORD)(-WHEEL_DELTA * notches);   // wheel-negative scrolls down
     const bool sent = SendInput(1, &in, sizeof(INPUT)) == 1;
 
     Sleep(60);
@@ -610,13 +672,41 @@ bool Session::WheelScroll(int notches)
     return sent;
 }
 
-ScrollResult Session::ScrollDown(ScrollInfo* info)
+int Session::ScrollBy(LONG px)
 {
+    const double step = m_pxPerNotch > 1.0 ? m_pxPerNotch : kDefaultPxPerNotch;
+    int remaining = (int)((px < 0 ? -px : px) / step + 0.5);
+    const int dir = px < 0 ? -1 : 1;
+    int sent = 0;
+
+    while (remaining > 0)
+    {
+        const int burst = remaining < kWheelBurstNotches ? remaining : kWheelBurstNotches;
+        if (!WheelScroll(burst * dir)) break;
+        sent      += burst;
+        remaining -= burst;
+        if (remaining > 0) Sleep(kWheelBurstGapMs);
+    }
+    if (sent) Sleep(kScrollSettleMs);
+    return sent * dir;
+}
+
+ScrollResult Session::Scroll(bool down, ScrollInfo* info, const std::vector<BookItem>* given)
+{
+    // +1 = towards the end of the library. Every distance below is measured
+    // "in the direction we asked for", so a positive move always means success.
+    const LONG dir = down ? 1 : -1;
+
     if (info) *info = ScrollInfo{};
 
-    std::vector<BookItem> before;
-    if (!SnapshotItems(&before, nullptr) || before.empty())
-        return ScrollResult::Failed;
+    std::vector<BookItem> fresh;
+    if (!given)
+    {
+        if (!SnapshotItems(&fresh, nullptr) || fresh.empty()) return ScrollResult::Failed;
+        given = &fresh;
+    }
+    if (given->empty()) return ScrollResult::Failed;
+    const std::vector<BookItem>& before = *given;
 
     LONG rowH = 0, viewH = 0;
     const bool haveMetrics = ListMetrics(before, &rowH, &viewH);
@@ -639,10 +729,10 @@ ScrollResult Session::ScrollDown(ScrollInfo* info)
     // Preferred route: the wheel, which moves a small measured amount per notch.
     if (IsForeground())
     {
-        int notches = (int)((targetPx / (m_pxPerNotch > 1.0 ? m_pxPerNotch : 48.0)) + 0.5);
+        int notches = (int)((targetPx / (m_pxPerNotch > 1.0 ? m_pxPerNotch : kDefaultPxPerNotch)) + 0.5);
         if (notches < 1) notches = 1;
 
-        if (WheelScroll(notches))
+        if (WheelScroll(notches * dir))
         {
             Sleep(kScrollSettleMs);
 
@@ -651,6 +741,7 @@ ScrollResult Session::ScrollDown(ScrollInfo* info)
             {
                 LONG moved = 0;
                 const bool measured = MeasureShift(before, after, &moved);
+                moved *= dir;
 
                 if (info)
                 {
@@ -688,7 +779,9 @@ ScrollResult Session::ScrollDown(ScrollInfo* info)
                                             __uuidof(IUIAutomationScrollPattern),
                                             (void**)&scroll)) && scroll)
     {
-        asked = SUCCEEDED(scroll->Scroll(ScrollAmount_NoAmount, ScrollAmount_LargeIncrement));
+        asked = SUCCEEDED(scroll->Scroll(ScrollAmount_NoAmount,
+                                         down ? ScrollAmount_LargeIncrement
+                                              : ScrollAmount_LargeDecrement));
         scroll->Release();
     }
     flat->Release();
@@ -703,6 +796,7 @@ ScrollResult Session::ScrollDown(ScrollInfo* info)
     LONG moved = 0;
     if (MeasureShift(before, after, &moved))
     {
+        moved *= dir;
         if (info) info->movedPx = moved;
         return moved > 0 ? ScrollResult::Moved : ScrollResult::NotMoved;
     }

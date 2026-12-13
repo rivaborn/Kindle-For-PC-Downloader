@@ -20,15 +20,17 @@ book's own **Download** button. There is no guessing and no blind keystrokes.
 
 - The Kindle app is running and showing your **Library** (not a book, not the store).
 - **List view** is recommended.
-- For a long run, sort by **Title** or **Author** rather than Recent. Under the Recent sort the
-  library re-orders itself as books finish downloading, which can shuffle rows between passes.
+- Sort by **Title** or **Author**, not Recent. Under the Recent sort the library re-orders itself
+  as books finish downloading, which shuffles rows between passes and stops the app from finding
+  its way back to books Kindle dropped (see *Dropped presses* below).
 
 ### Quick start
 
 1. Launch **Kindle Downloader**. It opens on the control dialog.
 2. Leave the mode on **New Kindle app (Microsoft Store)**.
-3. Set the **Delay** (1–60 seconds, default 3) — the pause after starting one download before
-   moving to the next. Raise it on a slow connection.
+3. Set the **Delay** (1–60 seconds, default 3) — the pause after pressing one book's Download
+   button before pressing the next. Kindle queues downloads, so this does not need to cover the
+   download itself.
 4. Optionally tick **Stop when this title is reached** and type a title (see below).
 5. Click **Start**.
 
@@ -40,14 +42,29 @@ The on-screen log shows each title as it goes, and the counters mean:
 
 | Counter         | Meaning                                                                              |
 | --------------- | ------------------------------------------------------------------------------------ |
-| **Downloaded**  | Confirmed finished — the book's Download button is gone.                              |
-| **In progress** | Pressed and downloading, but not finished yet. Kindle completes these in the background. |
+| **Downloaded**  | Verified: the book is in Kindle's content folder on disk.                             |
+| **Queued**      | Pressed, not on disk yet. Kindle fetches queued books a minute or two later.          |
 | **Already had** | Rows that were already downloaded before this run.                                    |
-| **Skipped**     | Genuinely could not be pressed after several retries. Should normally be 0.           |
+| **Missed**      | Still not on disk after being pressed up to three times, or could not be pressed.     |
 
-"In progress" is normal and not a problem. The app waits out your **Delay** watching for each
-download to finish; anything slower than that is left to Kindle, which finishes it whether or not
-the row is still on screen. Raise the Delay if you would rather see more of them confirmed.
+"Queued" is normal: Kindle takes a median of ~80 seconds to fetch a book after it is pressed.
+
+### Dropped presses
+
+The Kindle app sometimes ignores a press — especially just after the list scrolls, while it is
+still drawing the new rows — and gives no sign of it. The downloader therefore:
+
+- waits for each new screen to stop changing before its first press, and presses the first few
+  books on a screen more slowly;
+- checks Kindle's content folder (`%LOCALAPPDATA%\Packages\AMZNKindle.AmazonKindleReadingApp_*\LocalState\Classic\Content`)
+  rather than believing a press worked;
+- every 150 presses, jumps back to books Kindle has clearly passed by without downloading,
+  presses them again, and jumps back to where it was;
+- at the end, waits for Kindle's queue to empty, goes back for anything still missing (twice),
+  and lists any book it could not get by title, on screen and in the log.
+
+If you stop a run early, books still queued are reported as such; Kindle keeps fetching them. Any
+it drops keep their Download button, so the next run picks them up.
 
 ### The log file
 
